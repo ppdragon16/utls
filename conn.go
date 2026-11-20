@@ -183,6 +183,17 @@ func (c *Conn) NetConn() net.Conn {
 	return c.conn
 }
 
+// VisionReadBuffers exposes the post-handshake read state that XTLS Vision
+// hands to its direct-copy transition: the pending application-data reader and
+// the raw input buffer. It exists so Vision does not have to reproduce this
+// struct's layout with unsafe field offsets, which broke when rawInput became
+// an interface (pooled BytesBuffer) instead of a *bytes.Buffer: casting the
+// address of an interface value to *bytes.Buffer reads the interface header as
+// buffer fields and desynchronizes the Vision stream.
+func (c *Conn) VisionReadBuffers() (*bytes.Reader, BytesBuffer) {
+	return &c.input, c.rawInput
+}
+
 // A halfConn represents one direction of the record layer
 // connection, either sending or receiving.
 type halfConn struct {
