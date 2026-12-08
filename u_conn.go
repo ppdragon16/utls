@@ -674,6 +674,7 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 			n, err := ext.Read(extBuf)
 			if err != nil && err != io.EOF {
 				putBuf(extBuf)
+				putBuf(rawBuf)
 				return err
 			}
 			raw = append(raw, extBuf[:n]...)
