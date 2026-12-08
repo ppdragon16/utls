@@ -1471,9 +1471,17 @@ func (c *Conn) Close() error {
 	// lock busy -> a Read is in flight. That reader wakes as soon as
 	// c.conn.Close() below drops the underlying conn and releases c.in
 	// within microseconds, so a short bounded retry window lets Close still
-	// recycle in the common "teardown while active" case; if the reader is
-	// truly stuck, leave the buffers to the GC with the Conn instead of
-	// blocking Close forever.
+	// recycle in the common "teardown while active" case.
+	//
+	// If the reader is still inside the critical section after the window,
+	// keep trying in the background instead of dropping the pooled buffers
+	// to the GC: the buffers stay out of the pool for as long as a live
+	// reader can still reference the rawInput array, and every abandoned
+	// buffer permanently inflates the buffer pool's per-class in-use count
+	// (GetBuffer counted it, PutBuffer never runs). The background retry is
+	// itself bounded so a conn whose Close does not unblock a parked read
+	// cannot pin a goroutine forever; in that case the buffers go to the GC
+	// as before.
 	defer func() {
 		for range 10 {
 			if c.in.TryLock() {
@@ -1484,6 +1492,17 @@ func (c *Conn) Close() error {
 			}
 			time.Sleep(time.Millisecond)
 		}
+		go func() {
+			for range 5000 { // ~5s; the reader normally releases in microseconds
+				if c.in.TryLock() {
+					c.rawInput.Reset()
+					c.hand.Reset()
+					c.in.Unlock()
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
 	}()
 	// Interlock with Conn.Write above.
 	var x int32

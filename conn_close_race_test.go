@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,9 +18,10 @@ import (
 //     an out-of-band Reset panic ("slice bounds [:16384] with capacity 0").
 //   - Reset models returning the array to the pool (sets recycled, nils buf).
 type testPooled struct {
-	mu       sync.Mutex
+	mu       sync.Mutex // guards buf only: ReadFromN holds it across the blocking read
 	buf      []byte
-	recycled bool
+	recycled atomic.Bool
+	resets   atomic.Int32
 }
 
 func (b *testPooled) Len() int { return len(b.buf) }
@@ -65,9 +67,18 @@ func (b *testPooled) Grow(n int) {
 	b.buf = append(b.buf, make([]byte, n)...)
 }
 func (b *testPooled) Reset() {
-	b.recycled = true
+	// Count before publishing the flag so a reader that observes recycled
+	// also observes the reset count (the two atomics are not a pair).
+	b.resets.Add(1)
+	b.recycled.Store(true)
+	b.mu.Lock()
 	b.buf = nil
+	b.mu.Unlock()
 }
+
+func (b *testPooled) wasRecycled() bool { return b.recycled.Load() }
+
+func (b *testPooled) resetCount() int { return int(b.resets.Load()) }
 func (b *testPooled) Detach() []byte {
 	d := b.buf
 	b.buf = nil
@@ -119,13 +130,18 @@ func TestCloseRecyclesRawInputWhenIdle(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if !pb.recycled {
+	if !pb.wasRecycled() {
 		t.Fatal("Close with no read in flight did not recycle rawInput — pool hit-rate regression")
+	}
+	if got := pb.resetCount(); got != 1 {
+		t.Fatalf("rawInput reset %d times, want 1", got)
 	}
 }
 
-// Read in flight: Close must NOT recycle (TryLock fails) and the pending
-// reader must return cleanly — no use-after-put panic, no race.
+// Read in flight: Close must not recycle while the reader holds c.in (TryLock
+// fails), the pending reader must return cleanly — no use-after-put panic, no
+// race — and once the reader releases the buffers must still be recycled by
+// the background retry instead of being dropped to the GC.
 //
 // slowCloseConn makes Close() not wake the reader, so the reader stays
 // parked inside ReadFromN holding c.in — the exact production geometry
@@ -174,7 +190,7 @@ func TestCloseWhileReadInFlightSkipsRecycle(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatalf("iteration %d: Close: %v", i, err)
 		}
-		if pb.recycled {
+		if pb.wasRecycled() {
 			t.Fatalf("iteration %d: Close recycled rawInput while a Read was in flight", i)
 		}
 
@@ -183,6 +199,17 @@ func TestCloseWhileReadInFlightSkipsRecycle(t *testing.T) {
 		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Fatalf("iteration %d: Read did not return", i)
+		}
+		// The background recycler takes c.in as soon as the reader releases it.
+		deadline := time.Now().Add(2 * time.Second)
+		for !pb.wasRecycled() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if !pb.wasRecycled() {
+			t.Fatalf("iteration %d: buffers were not recycled after the reader released", i)
+		}
+		if got := pb.resetCount(); got != 1 {
+			t.Fatalf("iteration %d: rawInput reset %d times, want 1", i, got)
 		}
 	}
 }
@@ -214,14 +241,17 @@ func TestCloseRecyclesAfterReaderReleases(t *testing.T) {
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- c.Close() }() // enters the bounded retry loop
-	time.Sleep(2 * time.Millisecond)      // let Close attempt (and miss) first
+	time.Sleep(2 * time.Millisecond)       // let Close attempt (and miss) first
 
 	c1.Close() // wake the reader -> it releases c.in
 	<-done
 	if err := <-closeDone; err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if !pb.recycled {
+	if !pb.wasRecycled() {
 		t.Fatal("Close did not recycle after the reader released within the retry window")
+	}
+	if got := pb.resetCount(); got != 1 {
+		t.Fatalf("rawInput reset %d times, want 1", got)
 	}
 }
