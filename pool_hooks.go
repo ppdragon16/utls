@@ -93,6 +93,21 @@ func putBuf(buf []byte) {
 	}
 }
 
+// closeRecycleRetries bounds how long Close keeps trying to take the read
+// mutex before the buffers are abandoned. Variable so tests can shorten it.
+var closeRecycleRetries = 5000
+
+// abandonBuffer reports that b is deliberately left to the GC instead of being
+// recycled: a Close raced with an in-flight reader and could not take the read
+// mutex, so Reset would race with the reader's slice of the same array. Pooled
+// implementations settle their class accounting; plain bytes.Buffer wrappers
+// have nothing to report.
+func abandonBuffer(b BytesBuffer) {
+	if a, ok := b.(interface{ Abandon() }); ok {
+		a.Abandon()
+	}
+}
+
 // GetBuffer is the hook for external buffer allocation.
 // Set via SetBufferPool.
 var GetBuffer func(int) []byte

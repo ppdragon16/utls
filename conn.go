@@ -1493,7 +1493,7 @@ func (c *Conn) Close() error {
 			time.Sleep(time.Millisecond)
 		}
 		go func() {
-			for range 5000 { // ~5s; the reader normally releases in microseconds
+			for range closeRecycleRetries { // ~5s; the reader normally releases in microseconds
 				if c.in.TryLock() {
 					c.rawInput.Reset()
 					c.hand.Reset()
@@ -1502,6 +1502,12 @@ func (c *Conn) Close() error {
 				}
 				time.Sleep(time.Millisecond)
 			}
+			// The reader never released. It still references the rawInput
+			// array, so recycling would be corruption; tell the buffer pool
+			// the buffers are abandoned (left to the GC) so its per-class
+			// in-use accounting settles instead of counting them forever.
+			abandonBuffer(c.rawInput)
+			abandonBuffer(c.hand)
 		}()
 	}()
 	// Interlock with Conn.Write above.

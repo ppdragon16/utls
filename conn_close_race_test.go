@@ -18,10 +18,11 @@ import (
 //     an out-of-band Reset panic ("slice bounds [:16384] with capacity 0").
 //   - Reset models returning the array to the pool (sets recycled, nils buf).
 type testPooled struct {
-	mu       sync.Mutex // guards buf only: ReadFromN holds it across the blocking read
-	buf      []byte
-	recycled atomic.Bool
-	resets   atomic.Int32
+	mu        sync.Mutex // guards buf only: ReadFromN holds it across the blocking read
+	buf       []byte
+	recycled  atomic.Bool
+	resets    atomic.Int32
+	abandoned atomic.Int32
 }
 
 func (b *testPooled) Len() int { return len(b.buf) }
@@ -76,7 +77,10 @@ func (b *testPooled) Reset() {
 	b.mu.Unlock()
 }
 
-func (b *testPooled) wasRecycled() bool { return b.recycled.Load() }
+func (b *testPooled) Abandon() { b.abandoned.Add(1) }
+
+func (b *testPooled) wasRecycled() bool  { return b.recycled.Load() }
+func (b *testPooled) wasAbandoned() bool { return b.abandoned.Load() > 0 }
 
 func (b *testPooled) resetCount() int { return int(b.resets.Load()) }
 func (b *testPooled) Detach() []byte {
@@ -253,5 +257,65 @@ func TestCloseRecyclesAfterReaderReleases(t *testing.T) {
 	}
 	if got := pb.resetCount(); got != 1 {
 		t.Fatalf("rawInput reset %d times, want 1", got)
+	}
+}
+
+// TestCloseAbandonsBuffersWhenReaderNeverReleases pins the give-up path: when
+// the read mutex stays taken past the bounded retry, Close reports the pooled
+// buffers as abandoned (settling the pool's in-use accounting) instead of
+// recycling under a live reader.
+func TestCloseAbandonsBuffersWhenReaderNeverReleases(t *testing.T) {
+	old := closeRecycleRetries
+	closeRecycleRetries = 2
+	t.Cleanup(func() { closeRecycleRetries = old })
+
+	c1, c2 := net.Pipe()
+	sc := &slowCloseConn{Conn: c1, closeReq: make(chan struct{})}
+	c := &Conn{conn: sc, config: &Config{}, isClient: true}
+	pb := &testPooled{}
+	hand := &testPooled{}
+	c.rawInput = pb
+	c.hand = hand
+	c.rawInputN, _ = c.rawInput.(interface {
+		ReadFromN(r io.Reader, n int) error
+	})
+
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.in.Lock() // mirror readRecordOrCCS: hold the read mutex while parked
+		close(started)
+		defer c.in.Unlock()
+		_ = c.readFromUntil(c1, 16384)
+	}()
+	<-started
+	time.Sleep(time.Millisecond) // let the reader park inside ReadFromN
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !pb.wasAbandoned() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !pb.wasAbandoned() || !hand.wasAbandoned() {
+		t.Fatal("Close did not report the buffers as abandoned after the retry gave up")
+	}
+	if pb.wasRecycled() {
+		t.Fatal("abandoned rawInput was also recycled")
+	}
+
+	c2.Close() // wake the reader
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read did not return")
+	}
+	// The abandoned buffers must stay out of the pool even after the reader
+	// releases: the pool never got them back.
+	time.Sleep(20 * time.Millisecond)
+	if pb.wasRecycled() {
+		t.Fatal("abandoned rawInput was recycled after the reader released")
 	}
 }
