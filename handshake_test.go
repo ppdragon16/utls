@@ -429,6 +429,24 @@ func runMain(m *testing.M) int {
 	// the version without AES acceleration for test consistency.
 	hasAESGCMHardwareSupport = false
 
+	// The recorded handshakes are byte-exact, so the tests hand the TLS stack a
+	// deterministic reader (testConfig.Rand = zeroSource). crypto/ecdh routes
+	// that reader through crypto/internal/rand.CustomReader, which discards any
+	// non-default reader unless GODEBUG=cryptocustomrand=1 -- without it every
+	// ECDHE key share is random and all 64 recorded-ClientHello tests fail on a
+	// key-share mismatch. Set it before the first key is generated unless the
+	// caller already chose a value.
+	if !strings.Contains(os.Getenv("GODEBUG"), "cryptocustomrand=") {
+		godebug := "cryptocustomrand=1"
+		if existing := os.Getenv("GODEBUG"); existing != "" {
+			godebug = existing + "," + godebug
+		}
+		if err := os.Setenv("GODEBUG", godebug); err != nil {
+			fmt.Fprintf(os.Stderr, "cannot set GODEBUG: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	// Set up localPipe.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
