@@ -86,7 +86,7 @@ func (h *certHandles) release() {
 
 // evict removes a cacheEntry from the cache.
 func (cc *certCache) evict(e *cacheEntry) {
-	cc.Delete(string(e.cert.Raw))
+	cc.CompareAndDelete(string(e.cert.Raw), e)
 }
 
 // newCert returns a x509.Certificate parsed from der, interned in the cache. If

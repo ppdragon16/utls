@@ -110,6 +110,43 @@ func TestCertCacheFinalizerReleases(t *testing.T) {
 	}
 }
 
+func TestCertCacheNoLeakOnOversizedRSA(t *testing.T) {
+	testCert, _ := pem.Decode([]byte(largeRSAKeyCertPEM))
+	if testCert == nil {
+		t.Fatal("failed to decode largeRSAKeyCertPEM")
+	}
+	c := &Conn{conn: &discardConn{}, config: testConfig.Clone()}
+	if err := c.verifyServerCertificate([][]byte{testCert.Bytes}); err == nil {
+		t.Fatal("expected oversized RSA certificate to be rejected")
+	}
+	if _, ok := globalCertCache.Load(string(testCert.Bytes)); ok {
+		t.Fatal("rejected oversized RSA certificate leaked in globalCertCache")
+	}
+}
+
+func TestCertCacheEvictCompareAndDelete(t *testing.T) {
+	cc := certCache{}
+	p, _ := pem.Decode([]byte(rsaCertPEM))
+	if p == nil {
+		t.Fatal("failed to decode certificate")
+	}
+	oldEntry, err := cc.newCert(p.Bytes)
+	if err != nil {
+		t.Fatalf("newCert: %v", err)
+	}
+	// Simulate oldEntry being replaced by a newer entry for the same DER key.
+	newEntry := &cacheEntry{cert: oldEntry.cert}
+	newEntry.refs.Store(1)
+	cc.Store(string(p.Bytes), newEntry)
+
+	// Evicting the stale entry must not remove the replacement entry.
+	cc.evict(oldEntry)
+	got, ok := cc.Load(string(p.Bytes))
+	if !ok || got.(*cacheEntry) != newEntry {
+		t.Fatal("evicting stale cacheEntry deleted replacement entry")
+	}
+}
+
 func BenchmarkCertCache(b *testing.B) {
 	p, _ := pem.Decode([]byte(rsaCertPEM))
 	if p == nil {
