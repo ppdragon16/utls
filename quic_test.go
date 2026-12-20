@@ -638,30 +638,32 @@ func TestUQUICConnClose(t *testing.T) {
 		},
 	}
 
-	// Closing before Start must not panic and should recycle buffers.
+	// Closing before Start must not panic and should recycle hand (rawInput is omitted on QUIC).
 	unstarted := UQUICClient(cfg, HelloChrome_Auto)
-	unstartedRaw := unstarted.conn.rawInput.(*testPooled)
+	if unstarted.conn.rawInput != nil {
+		t.Fatal("UQUICClient unexpectedly initialized rawInput")
+	}
 	unstartedHand := unstarted.conn.hand.(*testPooled)
 	if err := unstarted.Close(); err != nil {
 		t.Fatalf("unstarted.Close() = %v, want nil", err)
 	}
-	if !unstartedRaw.wasRecycled() || !unstartedHand.wasRecycled() {
-		t.Fatalf("unstarted UQUICConn buffers not recycled: raw=%v hand=%v",
-			unstartedRaw.wasRecycled(), unstartedHand.wasRecycled())
+	if !unstartedHand.wasRecycled() {
+		t.Fatal("unstarted UQUICConn hand buffer not recycled")
 	}
 
-	// Closing after Start must not panic on nil underlying net.Conn and must recycle buffers.
+	// Closing after Start must not panic on nil underlying net.Conn and must recycle hand.
 	q := UQUICClient(cfg, HelloChrome_Auto)
-	rawBuf := q.conn.rawInput.(*testPooled)
+	if q.conn.rawInput != nil {
+		t.Fatal("UQUICClient unexpectedly initialized rawInput")
+	}
 	handBuf := q.conn.hand.(*testPooled)
 	if err := q.Start(context.Background()); err != nil {
 		t.Fatalf("q.Start() = %v", err)
 	}
 	q.SetTransportParameters([]byte{})
 	_ = q.Close()
-	if !rawBuf.wasRecycled() || !handBuf.wasRecycled() {
-		t.Fatalf("started UQUICConn buffers not recycled: raw=%v hand=%v",
-			rawBuf.wasRecycled(), handBuf.wasRecycled())
+	if !handBuf.wasRecycled() {
+		t.Fatal("started UQUICConn hand buffer not recycled")
 	}
 }
 
@@ -679,9 +681,10 @@ func TestQUICConnCloseRecyclesBuffers(t *testing.T) {
 	cli.conn.SetTransportParameters(nil)
 	srv := newTestQUICServer(t, srvCfg)
 	srv.conn.SetTransportParameters(nil)
-	cliRaw := cli.conn.conn.rawInput.(*testPooled)
+	if cli.conn.conn.rawInput != nil || srv.conn.conn.rawInput != nil {
+		t.Fatal("QUICConn unexpectedly initialized rawInput")
+	}
 	cliHand := cli.conn.conn.hand.(*testPooled)
-	srvRaw := srv.conn.conn.rawInput.(*testPooled)
 	srvHand := srv.conn.conn.hand.(*testPooled)
 
 	if err := runTestQUICConnection(context.Background(), cli, srv, nil); err != nil {
@@ -689,10 +692,10 @@ func TestQUICConnCloseRecyclesBuffers(t *testing.T) {
 	}
 	cli.conn.Close()
 	srv.conn.Close()
-	if !cliRaw.wasRecycled() || !cliHand.wasRecycled() {
-		t.Fatalf("QUIC client buffers not recycled: raw=%v hand=%v", cliRaw.wasRecycled(), cliHand.wasRecycled())
+	if !cliHand.wasRecycled() {
+		t.Fatal("QUIC client hand buffer not recycled")
 	}
-	if !srvRaw.wasRecycled() || !srvHand.wasRecycled() {
-		t.Fatalf("QUIC server buffers not recycled: raw=%v hand=%v", srvRaw.wasRecycled(), srvHand.wasRecycled())
+	if !srvHand.wasRecycled() {
+		t.Fatal("QUIC server hand buffer not recycled")
 	}
 }

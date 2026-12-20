@@ -173,7 +173,9 @@ type quicState struct {
 //
 // The config's MinVersion must be at least TLS 1.3.
 func QUICClient(config *QUICConfig) *QUICConn {
-	return newQUICConn(Client(nil, config.TLSConfig), config)
+	c := newTLSConn(nil, config.TLSConfig, true, false)
+	c.handshakeFn = c.clientHandshake
+	return newQUICConn(c, config)
 }
 
 // QUICServer returns a new TLS server side connection using QUICTransport as the
@@ -181,7 +183,9 @@ func QUICClient(config *QUICConfig) *QUICConn {
 //
 // The config's MinVersion must be at least TLS 1.3.
 func QUICServer(config *QUICConfig) *QUICConn {
-	return newQUICConn(Server(nil, config.TLSConfig), config)
+	c := newTLSConn(nil, config.TLSConfig, false, false)
+	c.handshakeFn = c.serverHandshake
+	return newQUICConn(c, config)
 }
 
 func newQUICConn(conn *Conn, config *QUICConfig) *QUICConn {
@@ -286,6 +290,9 @@ func (q *QUICConn) HandleData(level QUICEncryptionLevel, data []byte) error {
 		if err := q.conn.handlePostHandshakeMessage(); err != nil {
 			q.conn.handshakeErr = err
 		}
+	}
+	if q.conn.hand.Len() == 0 {
+		q.conn.hand.Reset()
 	}
 	if q.conn.handshakeErr != nil {
 		return quicError(q.conn.handshakeErr)

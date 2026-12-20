@@ -18,8 +18,6 @@ import (
 	"sync"
 
 	"github.com/refraction-networking/utls/internal/hkdf"
-
-	"github.com/refraction-networking/utls/cryptobyte"
 )
 
 type ClientHelloBuildStatus int
@@ -73,10 +71,14 @@ type UConn struct {
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
 // Config CAN be nil, but make sure to eventually specify ServerName.
 func UClient(conn net.Conn, config *Config, clientHelloID ClientHelloID) *UConn {
+	return newUClient(conn, config, clientHelloID, true)
+}
+
+func newUClient(conn net.Conn, config *Config, clientHelloID ClientHelloID, withRawInput bool) *UConn {
 	if config == nil {
 		config = &Config{}
 	}
-	tlsConn := NewTLSConn(conn, config, true)
+	tlsConn := newTLSConn(conn, config, true, withRawInput)
 	handshakeState := PubClientHandshakeState{C: tlsConn, Hello: &PubClientHelloMsg{}}
 	uconn := UConn{Conn: tlsConn, ClientHelloID: clientHelloID, HandshakeState: handshakeState}
 	uconn.HandshakeState.uconn = &uconn
@@ -380,7 +382,7 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	}
 
 	c.in.Lock()
-	defer c.in.Unlock()
+	defer c.unlockRead()
 
 	defer c.enterHandshake()()
 
@@ -394,18 +396,25 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	// [uTLS section ends]
 	c.handshakeErr = c.handshakeFn(handshakeCtx)
 
-	// Release key share keys after handshake — they are only needed during
-	// the TLS handshake (for ECDHE and ML-KEM decapsulation). Nil'ing them
-	// here allows the GC to reclaim ~8KB per connection immediately rather
-	// than retaining it for the entire connection lifetime.
+	// Release key share keys and ECH context after handshake — they are only
+	// needed during the TLS handshake (for ECDHE, ML-KEM decapsulation, and
+	// ECH encryption/confirmation). Nil'ing them here allows the GC to reclaim
+	// them immediately rather than retaining them for the connection lifetime.
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
 		c.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = nil
 		c.HandshakeState.State13.KeyShareKeys.Ecdhe = nil
 	}
+	c.echCtx = nil
 
 	if c.handshakeErr == nil {
 		c.handshakes++
+		if c.hand != nil && c.hand.Len() == 0 {
+			c.hand.Reset()
+		}
+		if c.input.Len() == 0 && c.rawInput != nil && c.rawInput.Len() == 0 {
+			c.rawInput.Reset()
+		}
 	} else {
 		// If an error occurred during the hadshake try to flush the
 		// alert that might be left in the buffer.
@@ -515,16 +524,27 @@ func (uconn *UConn) ApplyConfig() error {
 }
 
 func (uconn *UConn) extensionsList() []uint16 {
-
-	outerExts := []uint16{}
+	outerExts := make([]uint16, 0, len(uconn.Extensions))
+	if len(uconn.Extensions) == 0 {
+		return outerExts
+	}
+	bufSize := 2000
 	for _, ext := range uconn.Extensions {
-		buf := getBuf(2000)
-		buffer := cryptobyte.String(buf)
-		ext.Read(buffer)
+		if l := ext.Len(); l > bufSize {
+			bufSize = l
+		}
+	}
+	buf := getBuf(bufSize)
+	defer putBuf(buf)
+	for _, ext := range uconn.Extensions {
+		extLen := ext.Len()
 		var extension uint16
-		buffer.ReadUint16(&extension)
+		if extLen >= 2 {
+			clear(buf[:extLen])
+			ext.Read(buf[:extLen])
+			extension = binary.BigEndian.Uint16(buf[:2])
+		}
 		outerExts = append(outerExts, extension)
-		putBuf(buf)
 	}
 	return outerExts
 }
@@ -680,18 +700,28 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 
 	if len(uconn.Extensions) > 0 {
 		raw = binary.BigEndian.AppendUint16(raw, uint16(extensionsLen))
+		pos := len(raw)
+		if pos+extensionsLen > len(rawBuf) {
+			putBuf(rawBuf)
+			return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
+				". Got: " + strconv.Itoa(pos+extensionsLen))
+		}
+		clear(rawBuf[pos : pos+extensionsLen])
 		for _, ext := range uconn.Extensions {
-			extBuf := getBuf(ext.Len())
-			clear(extBuf)
-			n, err := ext.Read(extBuf)
+			extLen := ext.Len()
+			if pos+extLen > len(rawBuf) {
+				putBuf(rawBuf)
+				return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
+					". Got: " + strconv.Itoa(pos+extLen))
+			}
+			n, err := ext.Read(rawBuf[pos : pos+extLen])
 			if err != nil && err != io.EOF {
-				putBuf(extBuf)
 				putBuf(rawBuf)
 				return err
 			}
-			raw = append(raw, extBuf[:n]...)
-			putBuf(extBuf)
+			pos += n
 		}
+		raw = rawBuf[:pos]
 	}
 
 	if len(raw) != helloLen+4 {
@@ -965,15 +995,20 @@ func (c *UConn) Read(b []byte) (int, error) {
 	}
 
 	c.in.Lock()
-	defer c.in.Unlock()
+	defer c.unlockRead()
 
 	for c.input.Len() == 0 {
 		if err := c.readRecord(); err != nil {
 			return 0, err
 		}
-		for c.hand.Len() > 0 {
-			if err := c.handlePostHandshakeMessage(); err != nil {
-				return 0, err
+		if c.hand.Len() > 0 {
+			for c.hand.Len() > 0 {
+				if err := c.handlePostHandshakeMessage(); err != nil {
+					return 0, err
+				}
+			}
+			if c.hand.Len() == 0 {
+				c.hand.Reset()
 			}
 		}
 	}
@@ -992,6 +1027,14 @@ func (c *UConn) Read(b []byte) (int, error) {
 		if err := c.readRecord(); err != nil {
 			return n, err // will be io.EOF on closeNotify
 		}
+	}
+
+	// Return the idle rawInput backing buffer to the pool once both c.input
+	// (which slices rawInput's backing array) and c.rawInput are drained.
+	// The rawInput BytesBuffer object identity stays unchanged for XTLS Vision.
+	if c.input.Len() == 0 && c.rawInput.Len() == 0 {
+		c.input.Reset(nil)
+		c.rawInput.Reset()
 	}
 
 	return n, nil

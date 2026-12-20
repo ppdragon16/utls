@@ -122,6 +122,10 @@ type Conn struct {
 	// handshake, nor deliver application data. Protected by in.Mutex.
 	retryCount int
 
+	// buffersRecycled guards one-shot recycling of rawInput/hand on Close
+	// and reader-handoff. Protected by in.Mutex.
+	buffersRecycled bool
+
 	// activeCall indicates whether Close has been call in the low bit.
 	// the rest of the bits are the number of goroutines in Conn.Write.
 	activeCall atomic.Int32
@@ -131,14 +135,20 @@ type Conn struct {
 
 // NewTLSConn returns a *Conn with BytesBuffer fields initialized.
 func NewTLSConn(conn net.Conn, config *Config, isClient bool) *Conn {
+	return newTLSConn(conn, config, isClient, true)
+}
+
+func newTLSConn(conn net.Conn, config *Config, isClient, withRawInput bool) *Conn {
 	c := &Conn{
 		conn:     conn,
 		config:   config,
 		isClient: isClient,
 	}
 	c.hand = NewBytesBuffer()
-	c.rawInput = NewBytesBuffer()
-	c.rawInputN, _ = c.rawInput.(interface{ ReadFromN(io.Reader, int) error })
+	if withRawInput {
+		c.rawInput = NewBytesBuffer()
+		c.rawInputN, _ = c.rawInput.(interface{ ReadFromN(io.Reader, int) error })
+	}
 	return c
 }
 
@@ -259,6 +269,9 @@ func (hc *halfConn) changeCipherSpec() error {
 func (hc *halfConn) setTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte) {
 	// Recycle the old AEAD wrapper if it came from a pool.
 	if x, ok := hc.cipher.(*xorNonceAEAD); ok {
+		x.aead = nil
+		clear(x.nonceMask[:])
+		clear(x.nonceBuf[:])
 		xorNonceAEADPool.Put(x)
 	}
 	hc.trafficSecret = secret
@@ -502,7 +515,7 @@ func sliceForAppend(in []byte, n int) (head, tail []byte) {
 	if total := len(in) + n; cap(in) >= total {
 		head = in[:total]
 	} else {
-		head = getBuf(total)
+		head = make([]byte, total)
 		copy(head, in)
 	}
 	tail = head[len(in):]
@@ -829,6 +842,7 @@ func (c *Conn) retryReadRecord(expectChangeCipherSpec bool) error {
 // readFromUntil reads from r into c.rawInput until c.rawInput contains
 // at least n bytes or else returns an error.
 func (c *Conn) readFromUntil(r io.Reader, n int) error {
+	c.buffersRecycled = false
 	// Fast path: read directly into rawInput's backing array, no temp buffer.
 	if c.rawInputN != nil {
 		if err := c.rawInputN.ReadFromN(r, n); err != nil {
@@ -1016,8 +1030,11 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 		return len(data), nil
 	}
 
-	outScratch := getBuf(recordHeaderLen + maxCiphertext + 256)
-	defer func() { putBuf(outScratch) }()
+	var outScratch []byte
+	if len(data) > 0 {
+		outScratch = getBuf(recordHeaderLen + min(len(data), maxPlaintext) + 256)
+		defer putBuf(outScratch)
+	}
 
 	var n int
 	for len(data) > 0 {
@@ -1071,12 +1088,54 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 	c.out.Lock()
 	defer c.out.Unlock()
 
-	// Use a pooled buffer so marshalTo's Builder appends stay within
-	// pre-allocated capacity, avoiding heap allocations. maxHandshake
-	// (65536) covers the vast majority of handshake messages. If a
-	// message exceeds the buffer, the Builder grows via append as
-	// usual — same as the old marshal() behavior.
-	buf := getBuf(maxHandshake)
+	switch m := msg.(type) {
+	case *clientHelloMsg:
+		if m.original != nil {
+			if transcript != nil {
+				transcript.Write(m.original)
+			}
+			return c.writeRecordLocked(recordTypeHandshake, m.original)
+		}
+	case *finishedMsg:
+		if len(m.verifyData) <= 60 {
+			var stackBuf [64]byte
+			stackBuf[0] = typeFinished
+			stackBuf[3] = byte(len(m.verifyData))
+			copy(stackBuf[4:], m.verifyData)
+			data := stackBuf[:4+len(m.verifyData)]
+			if transcript != nil {
+				transcript.Write(data)
+			}
+			return c.writeRecordLocked(recordTypeHandshake, data)
+		}
+	case *keyUpdateMsg:
+		var stackBuf [5]byte
+		stackBuf[0] = typeKeyUpdate
+		stackBuf[3] = 1
+		if m.updateRequested {
+			stackBuf[4] = 1
+		}
+		data := stackBuf[:]
+		if transcript != nil {
+			transcript.Write(data)
+		}
+		return c.writeRecordLocked(recordTypeHandshake, data)
+	case *endOfEarlyDataMsg:
+		var stackBuf [4]byte
+		stackBuf[0] = typeEndOfEarlyData
+		data := stackBuf[:]
+		if transcript != nil {
+			transcript.Write(data)
+		}
+		return c.writeRecordLocked(recordTypeHandshake, data)
+	}
+
+	bufSize := 2048
+	switch msg.(type) {
+	case *certificateMsg, *certificateMsgTLS13, *utlsCompressedCertificateMsg:
+		bufSize = maxHandshake
+	}
+	buf := getBuf(bufSize)
 	defer putBuf(buf)
 	b := cryptobyte.NewBuilder(buf[:0])
 	if err := msg.marshalTo(b); err != nil {
@@ -1421,15 +1480,20 @@ func (c *Conn) Read(b []byte) (int, error) {
 	}
 
 	c.in.Lock()
-	defer c.in.Unlock()
+	defer c.unlockRead()
 
 	for c.input.Len() == 0 {
 		if err := c.readRecord(); err != nil {
 			return 0, err
 		}
-		for c.hand.Len() > 0 {
-			if err := c.handlePostHandshakeMessage(); err != nil {
-				return 0, err
+		if c.hand.Len() > 0 {
+			for c.hand.Len() > 0 {
+				if err := c.handlePostHandshakeMessage(); err != nil {
+					return 0, err
+				}
+			}
+			if c.hand.Len() == 0 {
+				c.hand.Reset()
 			}
 		}
 	}
@@ -1450,7 +1514,55 @@ func (c *Conn) Read(b []byte) (int, error) {
 		}
 	}
 
+	// Return the idle rawInput backing buffer to the pool once both c.input
+	// (which slices rawInput's backing array) and c.rawInput are drained.
+	// The rawInput BytesBuffer object identity stays unchanged for XTLS Vision.
+	if c.input.Len() == 0 && c.rawInput.Len() == 0 {
+		c.input.Reset(nil)
+		c.rawInput.Reset()
+	}
+
 	return n, nil
+}
+
+// recycleReadBuffersLocked resets rawInput/hand and clears c.input.
+// Caller must hold c.in.
+func (c *Conn) recycleReadBuffersLocked() {
+	if c.buffersRecycled {
+		return
+	}
+	c.buffersRecycled = true
+	c.input.Reset(nil)
+	if c.rawInput != nil {
+		c.rawInput.Reset()
+	}
+	if c.hand != nil {
+		c.hand.Reset()
+	}
+}
+
+// tryRecycleReadBuffers attempts a single non-blocking TryLock on c.in and
+// recycles rawInput/hand if no reader currently holds the lock.
+func (c *Conn) tryRecycleReadBuffers() {
+	if !c.in.TryLock() {
+		return
+	}
+	c.recycleReadBuffersLocked()
+	c.in.Unlock()
+}
+
+// unlockRead releases c.in, recycling rawInput/hand immediately if Close ran
+// while c.in was held. The post-unlock activeCall re-check closes the
+// preemption window where Close set activeCall bit 0 and failed TryLock
+// between the first check and c.in.Unlock().
+func (c *Conn) unlockRead() {
+	if c.activeCall.Load()&1 != 0 {
+		c.recycleReadBuffersLocked()
+	}
+	c.in.Unlock()
+	if c.activeCall.Load()&1 != 0 {
+		c.tryRecycleReadBuffers()
+	}
 }
 
 // Close closes the connection.
@@ -1467,71 +1579,13 @@ func (c *Conn) Close() error {
 		}
 	}
 
-	// Recycle rawInput/hand, but ONLY when no Read is in flight. Close is
-	// only interlocked with Write (activeCall bit 1), so a Read may be
-	// parked inside readFromUntil -> ReadFromN holding cap(rawInput backing
-	// array) — an unconditional Reset there nils the slice, PutBuffers the
-	// array, and the pending slice op panics with "slice bounds out of
-	// range [:16384] with capacity 0" (observed via smux.recvLoop ->
-	// vless.ReadRespHeader), with the recycled array potentially handed to
-	// another connection (cross-connection corruption).
-	//
-	// c.in is the read-path mutex: every rawInput access happens under it
-	// (readRecordOrCCS/readFromUntil). TryLock therefore distinguishes the
-	// two cases without blocking or deadlocking (QUIC event callbacks run
-	// under the same lock): lock acquired -> no reader -> safe to recycle;
-	// lock busy -> a Read is in flight. That reader wakes as soon as
-	// c.conn.Close() below drops the underlying conn and releases c.in
-	// within microseconds, so a short bounded retry window lets Close still
-	// recycle in the common "teardown while active" case.
-	//
-	// If the reader is still inside the critical section after the window,
-	// keep trying in the background instead of dropping the pooled buffers
-	// to the GC: the buffers stay out of the pool for as long as a live
-	// reader can still reference the rawInput array, and every abandoned
-	// buffer permanently inflates the buffer pool's per-class in-use count
-	// (GetBuffer counted it, PutBuffer never runs). The background retry is
-	// itself bounded so a conn whose Close does not unblock a parked read
-	// cannot pin a goroutine forever; in that case the buffers go to the GC
-	// as before.
-	//
-	// Registered AFTER the activeCall CAS so only the single winning Close
-	// call ever recycles or abandons rawInput/hand.
-	defer func() {
-		recycle := func() bool {
-			if !c.in.TryLock() {
-				return false
-			}
-			if c.rawInput != nil {
-				c.rawInput.Reset()
-			}
-			if c.hand != nil {
-				c.hand.Reset()
-			}
-			c.in.Unlock()
-			return true
-		}
-		for range 10 {
-			if recycle() {
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		go func() {
-			for range closeRecycleRetries { // ~5s; the reader normally releases in microseconds
-				if recycle() {
-					return
-				}
-				time.Sleep(time.Millisecond)
-			}
-			// The reader never released. It still references the rawInput
-			// array, so recycling would be corruption; tell the buffer pool
-			// the buffers are abandoned (left to the GC) so its per-class
-			// in-use accounting settles instead of counting them forever.
-			abandonBuffer(c.rawInput)
-			abandonBuffer(c.hand)
-		}()
-	}()
+	// Recycle rawInput/hand without sleeping or spawning polling goroutines:
+	// try one non-blocking c.in.TryLock() after c.conn.Close(). If a Read or
+	// Handshake currently holds c.in, its deferred unlockRead() observes
+	// activeCall bit 0 (set above) and recycles the buffers immediately as
+	// soon as c.conn.Close() wakes it. Registered after the activeCall CAS so
+	// only the winning Close call participates.
+	defer c.tryRecycleReadBuffers()
 
 	if c.conn == nil {
 		return nil
@@ -1675,11 +1729,17 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 	}
 
 	c.in.Lock()
-	defer c.in.Unlock()
+	defer c.unlockRead()
 
 	c.handshakeErr = c.handshakeFn(handshakeCtx)
 	if c.handshakeErr == nil {
 		c.handshakes++
+		if c.hand != nil && c.hand.Len() == 0 {
+			c.hand.Reset()
+		}
+		if c.input.Len() == 0 && c.rawInput != nil && c.rawInput.Len() == 0 {
+			c.rawInput.Reset()
+		}
 	} else {
 		// If an error occurred during the handshake try to flush the
 		// alert that might be left in the buffer.

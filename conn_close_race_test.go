@@ -179,38 +179,36 @@ func TestCloseWhileReadInFlightSkipsRecycle(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			// Mirror production: readRecordOrCCS holds c.in for the whole
-			// read path (Conn.Read can't be used here — it forces a
-			// handshake first). Park holding the lock, then block in
-			// ReadFromN on the pipe.
+			// Mirror production: Conn.Read / UConn.Read hold c.in for the whole
+			// read path and release via defer c.unlockRead().
 			c.in.Lock()
-			defer c.in.Unlock()
+			defer c.unlockRead()
 			_ = c.readFromUntil(c1, 16384)
 		}()
 
 		// Wait until the reader is parked holding c.in, then Close: the
-		// deferred TryLock must fail and skip the recycle.
+		// deferred TryLock must fail immediately (zero sleep) and hand off
+		// recycling to the reader's unlockRead().
 		time.Sleep(2 * time.Millisecond)
+		start := time.Now()
 		if err := c.Close(); err != nil {
 			t.Fatalf("iteration %d: Close: %v", i, err)
+		}
+		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+			t.Fatalf("iteration %d: Close slept unexpectedly (%v)", i, elapsed)
 		}
 		if pb.wasRecycled() {
 			t.Fatalf("iteration %d: Close recycled rawInput while a Read was in flight", i)
 		}
 
-		c2.Close() // now wake the reader
+		c2.Close() // now wake the reader -> unlockRead recycles immediately
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Fatalf("iteration %d: Read did not return", i)
 		}
-		// The background recycler takes c.in as soon as the reader releases it.
-		deadline := time.Now().Add(2 * time.Second)
-		for !pb.wasRecycled() && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
 		if !pb.wasRecycled() {
-			t.Fatalf("iteration %d: buffers were not recycled after the reader released", i)
+			t.Fatalf("iteration %d: buffers were not recycled by reader handoff", i)
 		}
 		if got := pb.resetCount(); got != 1 {
 			t.Fatalf("iteration %d: rawInput reset %d times, want 1", i, got)
@@ -236,40 +234,33 @@ func TestCloseRecyclesAfterReaderReleases(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.in.Lock() // mirror readRecordOrCCS: hold the read mutex while parked
+		c.in.Lock() // mirror Conn.Read: hold c.in while parked and release via unlockRead
 		close(readerStarted)
 		_ = c.readFromUntil(c1, 16384) // blocks in ReadFromN on the pipe
-		c.in.Unlock()
+		c.unlockRead()
 	}()
 	<-readerStarted
 
 	closeDone := make(chan error, 1)
-	go func() { closeDone <- c.Close() }() // enters the bounded retry loop
-	time.Sleep(2 * time.Millisecond)       // let Close attempt (and miss) first
-
-	c1.Close() // wake the reader -> it releases c.in
-	<-done
+	go func() { closeDone <- c.Close() }() // sets activeCall bit 0, closes c1, TryLock
 	if err := <-closeDone; err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	<-done
 	if !pb.wasRecycled() {
-		t.Fatal("Close did not recycle after the reader released within the retry window")
+		t.Fatal("buffers were not recycled after reader handoff")
 	}
 	if got := pb.resetCount(); got != 1 {
 		t.Fatalf("rawInput reset %d times, want 1", got)
 	}
 }
 
-// TestCloseAbandonsBuffersWhenReaderNeverReleases pins the give-up path: when
-// the read mutex stays taken past the bounded retry, Close reports the pooled
-// buffers as abandoned (settling the pool's in-use accounting) instead of
-// recycling under a live reader.
-func TestCloseAbandonsBuffersWhenReaderNeverReleases(t *testing.T) {
-	old := closeRecycleRetries
-	closeRecycleRetries = 2
-	t.Cleanup(func() { closeRecycleRetries = old })
-
+// TestCloseRepeatedCallsRecycleOnce verifies that repeated Close calls while a
+// reader is in flight return net.ErrClosed and recycle rawInput/hand exactly
+// once when the reader releases c.in.
+func TestCloseRepeatedCallsRecycleOnce(t *testing.T) {
 	c1, c2 := net.Pipe()
+	defer c2.Close()
 	sc := &slowCloseConn{Conn: c1, closeReq: make(chan struct{})}
 	c := &Conn{conn: sc, config: &Config{}, isClient: true}
 	pb := &testPooled{}
@@ -280,43 +271,27 @@ func TestCloseAbandonsBuffersWhenReaderNeverReleases(t *testing.T) {
 		ReadFromN(r io.Reader, n int) error
 	})
 
-	started := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.in.Lock() // mirror readRecordOrCCS: hold the read mutex while parked
-		close(started)
-		defer c.in.Unlock()
-		_ = c.readFromUntil(c1, 16384)
-	}()
-	<-started
-	time.Sleep(time.Millisecond) // let the reader park inside ReadFromN
+	c.in.Lock()
 
 	if err := c.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+		t.Fatalf("first Close: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !pb.wasAbandoned() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	for i := range 5 {
+		if err := c.Close(); err != net.ErrClosed {
+			t.Fatalf("Close #%d = %v, want net.ErrClosed", i+2, err)
+		}
 	}
-	if !pb.wasAbandoned() || !hand.wasAbandoned() {
-		t.Fatal("Close did not report the buffers as abandoned after the retry gave up")
-	}
-	if pb.wasRecycled() {
-		t.Fatal("abandoned rawInput was also recycled")
+	if pb.wasRecycled() || hand.wasRecycled() {
+		t.Fatal("Close recycled buffers while reader still held c.in")
 	}
 
-	c2.Close() // wake the reader
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Read did not return")
+	c.unlockRead()
+
+	if got := pb.resetCount(); got != 1 {
+		t.Fatalf("rawInput reset %d times, want 1", got)
 	}
-	// The abandoned buffers must stay out of the pool even after the reader
-	// releases: the pool never got them back.
-	time.Sleep(20 * time.Millisecond)
-	if pb.wasRecycled() {
-		t.Fatal("abandoned rawInput was recycled after the reader released")
+	if got := hand.resetCount(); got != 1 {
+		t.Fatalf("hand reset %d times, want 1", got)
 	}
 }
 
@@ -427,48 +402,45 @@ func TestUConnCloseRawHelloOwnership(t *testing.T) {
 	}
 }
 
-func TestCloseRepeatedCallsDoNotDoubleAbandon(t *testing.T) {
-	old := closeRecycleRetries
-	closeRecycleRetries = 2
-	t.Cleanup(func() { closeRecycleRetries = old })
+func TestCloseRealReadHandoff(t *testing.T) {
+	for i := range 20 {
+		c1, c2 := net.Pipe()
+		c := &Conn{conn: c1, config: &Config{}, isClient: true, closeNotifySent: true}
+		c.isHandshakeComplete.Store(true)
+		pb := &testPooled{}
+		hand := &testPooled{}
+		c.rawInput = pb
+		c.hand = hand
+		c.rawInputN, _ = c.rawInput.(interface {
+			ReadFromN(r io.Reader, n int) error
+		})
 
-	c1, c2 := net.Pipe()
-	defer c2.Close()
-	sc := &slowCloseConn{Conn: c1, closeReq: make(chan struct{})}
-	c := &Conn{conn: sc, config: &Config{}, isClient: true}
-	pb := &testPooled{}
-	hand := &testPooled{}
-	c.rawInput = pb
-	c.hand = hand
-	c.rawInputN, _ = c.rawInput.(interface {
-		ReadFromN(r io.Reader, n int) error
-	})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var buf [64]byte
+			_, _ = c.Read(buf[:])
+		}()
 
-	c.in.Lock()
-	defer c.in.Unlock()
-
-	if err := c.Close(); err != nil {
-		t.Fatalf("first Close: %v", err)
-	}
-	// Repeated Close calls must return net.ErrClosed immediately and must not
-	// schedule extra recycle/abandon goroutines.
-	for i := range 5 {
-		if err := c.Close(); err != net.ErrClosed {
-			t.Fatalf("Close #%d = %v, want net.ErrClosed", i+2, err)
-		}
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for !pb.wasAbandoned() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
-	}
-	// Give any stray goroutines time to run if they existed.
-	time.Sleep(30 * time.Millisecond)
-
-	if got := pb.abandoned.Load(); got != 1 {
-		t.Fatalf("rawInput abandoned %d times, want 1", got)
-	}
-	if got := hand.abandoned.Load(); got != 1 {
-		t.Fatalf("hand abandoned %d times, want 1", got)
+		start := time.Now()
+		if err := c.Close(); err != nil {
+			t.Fatalf("iteration %d: Close: %v", i, err)
+		}
+		if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+			t.Fatalf("iteration %d: Close took %v, expected zero sleep", i, elapsed)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: Read did not return", i)
+		}
+		_ = c2.Close()
+		if !pb.wasRecycled() || !hand.wasRecycled() {
+			t.Fatalf("iteration %d: buffers not recycled (raw=%v hand=%v)", i, pb.wasRecycled(), hand.wasRecycled())
+		}
+		if got := pb.resetCount(); got != 1 {
+			t.Fatalf("iteration %d: rawInput reset %d times, want 1", i, got)
+		}
 	}
 }

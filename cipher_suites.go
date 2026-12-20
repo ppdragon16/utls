@@ -13,6 +13,7 @@ import (
 	"crypto/rc4"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"hash"
 	"runtime"
@@ -479,6 +480,7 @@ func (f *prefixNonceAEAD) Open(out, nonce, ciphertext, additionalData []byte) ([
 // before each call.
 type xorNonceAEAD struct {
 	nonceMask [aeadNonceLength]byte
+	nonceBuf  [aeadNonceLength]byte
 	aead      cipher.AEAD
 }
 
@@ -489,27 +491,31 @@ func (f *xorNonceAEAD) Overhead() int         { return f.aead.Overhead() }
 func (f *xorNonceAEAD) explicitNonceLen() int { return 0 }
 
 func (f *xorNonceAEAD) Seal(out, nonce, plaintext, additionalData []byte) []byte {
-	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
+	if len(nonce) == 8 {
+		binary.LittleEndian.PutUint32(f.nonceBuf[:4], binary.LittleEndian.Uint32(f.nonceMask[:4]))
+		binary.LittleEndian.PutUint64(f.nonceBuf[4:],
+			binary.LittleEndian.Uint64(f.nonceMask[4:])^binary.LittleEndian.Uint64(nonce))
+		return f.aead.Seal(out, f.nonceBuf[:], plaintext, additionalData)
 	}
-	result := f.aead.Seal(out, f.nonceMask[:], plaintext, additionalData)
+	f.nonceBuf = f.nonceMask
 	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
+		f.nonceBuf[4+i] ^= b
 	}
-
-	return result
+	return f.aead.Seal(out, f.nonceBuf[:], plaintext, additionalData)
 }
 
 func (f *xorNonceAEAD) Open(out, nonce, ciphertext, additionalData []byte) ([]byte, error) {
-	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
+	if len(nonce) == 8 {
+		binary.LittleEndian.PutUint32(f.nonceBuf[:4], binary.LittleEndian.Uint32(f.nonceMask[:4]))
+		binary.LittleEndian.PutUint64(f.nonceBuf[4:],
+			binary.LittleEndian.Uint64(f.nonceMask[4:])^binary.LittleEndian.Uint64(nonce))
+		return f.aead.Open(out, f.nonceBuf[:], ciphertext, additionalData)
 	}
-	result, err := f.aead.Open(out, f.nonceMask[:], ciphertext, additionalData)
+	f.nonceBuf = f.nonceMask
 	for i, b := range nonce {
-		f.nonceMask[4+i] ^= b
+		f.nonceBuf[4+i] ^= b
 	}
-
-	return result, err
+	return f.aead.Open(out, f.nonceBuf[:], ciphertext, additionalData)
 }
 
 func aeadAESGCM(key, noncePrefix []byte) aead {
