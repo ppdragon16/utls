@@ -1455,6 +1455,18 @@ func (c *Conn) Read(b []byte) (int, error) {
 
 // Close closes the connection.
 func (c *Conn) Close() error {
+	// Interlock with Conn.Write above.
+	var x int32
+	for {
+		x = c.activeCall.Load()
+		if x&1 != 0 {
+			return net.ErrClosed
+		}
+		if c.activeCall.CompareAndSwap(x, x|1) {
+			break
+		}
+	}
+
 	// Recycle rawInput/hand, but ONLY when no Read is in flight. Close is
 	// only interlocked with Write (activeCall bit 1), so a Read may be
 	// parked inside readFromUntil -> ReadFromN holding cap(rawInput backing
@@ -1482,22 +1494,32 @@ func (c *Conn) Close() error {
 	// itself bounded so a conn whose Close does not unblock a parked read
 	// cannot pin a goroutine forever; in that case the buffers go to the GC
 	// as before.
+	//
+	// Registered AFTER the activeCall CAS so only the single winning Close
+	// call ever recycles or abandons rawInput/hand.
 	defer func() {
-		for range 10 {
-			if c.in.TryLock() {
+		recycle := func() bool {
+			if !c.in.TryLock() {
+				return false
+			}
+			if c.rawInput != nil {
 				c.rawInput.Reset()
+			}
+			if c.hand != nil {
 				c.hand.Reset()
-				c.in.Unlock()
+			}
+			c.in.Unlock()
+			return true
+		}
+		for range 10 {
+			if recycle() {
 				return
 			}
 			time.Sleep(time.Millisecond)
 		}
 		go func() {
 			for range closeRecycleRetries { // ~5s; the reader normally releases in microseconds
-				if c.in.TryLock() {
-					c.rawInput.Reset()
-					c.hand.Reset()
-					c.in.Unlock()
+				if recycle() {
 					return
 				}
 				time.Sleep(time.Millisecond)
@@ -1510,17 +1532,7 @@ func (c *Conn) Close() error {
 			abandonBuffer(c.hand)
 		}()
 	}()
-	// Interlock with Conn.Write above.
-	var x int32
-	for {
-		x = c.activeCall.Load()
-		if x&1 != 0 {
-			return net.ErrClosed
-		}
-		if c.activeCall.CompareAndSwap(x, x|1) {
-			break
-		}
-	}
+
 	if c.conn == nil {
 		return nil
 	}

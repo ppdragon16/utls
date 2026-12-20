@@ -426,3 +426,49 @@ func TestUConnCloseRawHelloOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseRepeatedCallsDoNotDoubleAbandon(t *testing.T) {
+	old := closeRecycleRetries
+	closeRecycleRetries = 2
+	t.Cleanup(func() { closeRecycleRetries = old })
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	sc := &slowCloseConn{Conn: c1, closeReq: make(chan struct{})}
+	c := &Conn{conn: sc, config: &Config{}, isClient: true}
+	pb := &testPooled{}
+	hand := &testPooled{}
+	c.rawInput = pb
+	c.hand = hand
+	c.rawInputN, _ = c.rawInput.(interface {
+		ReadFromN(r io.Reader, n int) error
+	})
+
+	c.in.Lock()
+	defer c.in.Unlock()
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	// Repeated Close calls must return net.ErrClosed immediately and must not
+	// schedule extra recycle/abandon goroutines.
+	for i := range 5 {
+		if err := c.Close(); err != net.ErrClosed {
+			t.Fatalf("Close #%d = %v, want net.ErrClosed", i+2, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !pb.wasAbandoned() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	// Give any stray goroutines time to run if they existed.
+	time.Sleep(30 * time.Millisecond)
+
+	if got := pb.abandoned.Load(); got != 1 {
+		t.Fatalf("rawInput abandoned %d times, want 1", got)
+	}
+	if got := hand.abandoned.Load(); got != 1 {
+		t.Fatalf("hand abandoned %d times, want 1", got)
+	}
+}
