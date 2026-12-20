@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -47,13 +48,21 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (process
 	return nil, nil
 }
 
+var (
+	brotliCertReaderPool = sync.Pool{New: func() any { return brotli.NewReader(nil) }}
+	zlibCertReaderPool   sync.Pool
+	zstdCertDecoderPool  sync.Pool
+)
+
 // called by (*clientHandshakeStateTLS13).utlsReadServerCertificate() when UtlsCompressCertExtension is used
 func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateMsg) (*certificateMsgTLS13, error) {
 	var (
 		decompressed io.Reader
-		compressed   = bytes.NewReader(m.compressedCertificateMessage)
+		compressed   bytes.Reader
 		c            = hs.c
 	)
+	compressed.Reset(m.compressedCertificateMessage)
+	defer compressed.Reset(nil)
 
 	// Check to see if the peer responded with an algorithm we advertised.
 	supportedAlg := false
@@ -69,25 +78,66 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 
 	switch CertCompressionAlgo(m.algorithm) {
 	case CertCompressionBrotli:
-		decompressed = brotli.NewReader(compressed)
+		br := brotliCertReaderPool.Get().(*brotli.Reader)
+		if err := br.Reset(&compressed); err != nil {
+			_ = br.Reset(nil)
+			brotliCertReaderPool.Put(br)
+			c.sendAlert(alertBadCertificate)
+			return nil, fmt.Errorf("failed to reset brotli reader: %w", err)
+		}
+		defer func() {
+			_ = br.Reset(nil)
+			brotliCertReaderPool.Put(br)
+		}()
+		decompressed = br
 
 	case CertCompressionZlib:
-		rc, err := zlib.NewReader(compressed)
-		if err != nil {
-			c.sendAlert(alertBadCertificate)
-			return nil, fmt.Errorf("failed to open zlib reader: %w", err)
+		var rc io.ReadCloser
+		if v := zlibCertReaderPool.Get(); v != nil {
+			rc = v.(io.ReadCloser)
+			if err := rc.(zlib.Resetter).Reset(&compressed, nil); err != nil {
+				c.sendAlert(alertBadCertificate)
+				return nil, fmt.Errorf("failed to open zlib reader: %w", err)
+			}
+		} else {
+			var err error
+			rc, err = zlib.NewReader(&compressed)
+			if err != nil {
+				c.sendAlert(alertBadCertificate)
+				return nil, fmt.Errorf("failed to open zlib reader: %w", err)
+			}
 		}
-		defer rc.Close()
+		defer func() {
+			_ = rc.Close()
+			zlibCertReaderPool.Put(rc)
+		}()
 		decompressed = rc
 
 	case CertCompressionZstd:
-		rc, err := zstd.NewReader(compressed)
-		if err != nil {
-			c.sendAlert(alertBadCertificate)
-			return nil, fmt.Errorf("failed to open zstd reader: %w", err)
+		var dec *zstd.Decoder
+		if v := zstdCertDecoderPool.Get(); v != nil {
+			dec = v.(*zstd.Decoder)
+			if err := dec.Reset(&compressed); err != nil {
+				dec.Close()
+				c.sendAlert(alertBadCertificate)
+				return nil, fmt.Errorf("failed to open zstd reader: %w", err)
+			}
+		} else {
+			var err error
+			dec, err = zstd.NewReader(&compressed, zstd.WithDecoderConcurrency(1))
+			if err != nil {
+				c.sendAlert(alertBadCertificate)
+				return nil, fmt.Errorf("failed to open zstd reader: %w", err)
+			}
 		}
-		defer rc.Close()
-		decompressed = rc
+		defer func() {
+			if err := dec.Reset(nil); err == nil {
+				zstdCertDecoderPool.Put(dec)
+			} else {
+				dec.Close()
+			}
+		}()
+		decompressed = dec
 
 	default:
 		c.sendAlert(alertBadCertificate)
@@ -100,17 +150,17 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 	rawMsg[2] = uint8(m.uncompressedLength >> 8)
 	rawMsg[3] = uint8(m.uncompressedLength)
 
-	n, err := decompressed.Read(rawMsg[4:])
-	if err != nil && !errors.Is(err, io.EOF) {
+	n, err := io.ReadFull(decompressed, rawMsg[4:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// If, after decompression, the specified length does not match the actual length, the party
+			// receiving the invalid message MUST abort the connection with the "bad_certificate" alert.
+			// https://datatracker.ietf.org/doc/html/rfc8879#section-4
+			c.sendAlert(alertBadCertificate)
+			return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", n, m.uncompressedLength)
+		}
 		c.sendAlert(alertBadCertificate)
 		return nil, err
-	}
-	if n < len(rawMsg)-4 {
-		// If, after decompression, the specified length does not match the actual length, the party
-		// receiving the invalid message MUST abort the connection with the "bad_certificate" alert.
-		// https://datatracker.ietf.org/doc/html/rfc8879#section-4
-		c.sendAlert(alertBadCertificate)
-		return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", n, m.uncompressedLength)
 	}
 	certMsg := new(certificateMsgTLS13)
 	if !certMsg.unmarshal(rawMsg) {
@@ -130,10 +180,11 @@ func (hs *clientHandshakeStateTLS13) serverFinishedReceived() error {
 
 func (hs *clientHandshakeStateTLS13) sendClientEncryptedExtensions() error {
 	c := hs.c
-	clientEncryptedExtensions := new(utlsClientEncryptedExtensionsMsg)
 	if c.utls.applicationSettingsCodepoint != 0 {
-		clientEncryptedExtensions.applicationSettingsCodepoint = c.utls.applicationSettingsCodepoint
-		clientEncryptedExtensions.applicationSettings = c.utls.localApplicationSettings
+		clientEncryptedExtensions := &utlsClientEncryptedExtensionsMsg{
+			applicationSettingsCodepoint: c.utls.applicationSettingsCodepoint,
+			applicationSettings:          c.utls.localApplicationSettings,
+		}
 		if _, err := c.writeHandshakeRecord(clientEncryptedExtensions, hs.transcript); err != nil {
 			return err
 		}

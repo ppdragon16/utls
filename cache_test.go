@@ -147,6 +147,30 @@ func TestCertCacheEvictCompareAndDelete(t *testing.T) {
 	}
 }
 
+func TestCertCacheHitZeroAllocs(t *testing.T) {
+	cc := certCache{}
+	p, _ := pem.Decode([]byte(rsaCertPEM))
+	if p == nil {
+		t.Fatal("failed to decode certificate")
+	}
+	entry, err := cc.newCert(p.Bytes)
+	if err != nil {
+		t.Fatalf("newCert: %v", err)
+	}
+	h := cc.newCertHandles()
+	h.add(entry)
+	defer h.release()
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		got, err := cc.newCert(p.Bytes)
+		if err != nil || got != entry {
+			t.Fatalf("unexpected hit result: %v, %v", got, err)
+		}
+	}); allocs != 0 {
+		t.Errorf("certCache.newCert hit allocs = %.1f, want 0", allocs)
+	}
+}
+
 func BenchmarkCertCache(b *testing.B) {
 	p, _ := pem.Decode([]byte(rsaCertPEM))
 	if p == nil {

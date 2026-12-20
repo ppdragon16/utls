@@ -16,40 +16,90 @@ type cacheEntry struct {
 	cert *x509.Certificate
 }
 
+const certCacheShards = 16
+
+type certCacheShard struct {
+	mu      sync.RWMutex
+	entries map[string]*cacheEntry
+}
+
 // certCache implements an intern table for reference counted x509.Certificates,
 // implemented in a similar fashion to BoringSSL's CRYPTO_BUFFER_POOL. This
 // allows for a single x509.Certificate to be kept in memory and referenced from
 // multiple Conns. Returned references should not be mutated by callers. Certificates
 // are still safe to use after they are removed from the cache.
 //
-// The main difference between this implementation and CRYPTO_BUFFER_POOL is that
-// CRYPTO_BUFFER_POOL is a more  generic structure which supports blobs of data,
-// rather than specific structures. Since we only care about x509.Certificates,
-// certCache is implemented as a specific cache, rather than a generic one.
-//
-// See https://boringssl.googlesource.com/boringssl/+/master/include/openssl/pool.h
-// and https://boringssl.googlesource.com/boringssl/+/master/crypto/pool/pool.c
-// for the BoringSSL reference.
+// Using 16 RWMutex-guarded map[string]*cacheEntry shards instead of sync.Map
+// restores Go's zero-alloc m[string(der)] compiler optimization for lookups and
+// deletions, avoiding ~4.5 KiB DER string heap allocations on every cache hit.
 type certCache struct {
-	sync.Map
+	shards [certCacheShards]certCacheShard
 }
 
 var globalCertCache = new(certCache)
+
+func certCacheShardIdxBytes(der []byte) int {
+	// The trailing bytes of an X.509 DER certificate are its cryptographic
+	// signature, which is uniformly distributed across distinct certificates.
+	var h uint32 = 2166136261
+	start := len(der) - 16
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(der); i++ {
+		h ^= uint32(der[i])
+		h *= 16777619
+	}
+	return int(h & (certCacheShards - 1))
+}
+
+func certCacheShardIdxString(der string) int {
+	var h uint32 = 2166136261
+	start := len(der) - 16
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(der); i++ {
+		h ^= uint32(der[i])
+		h *= 16777619
+	}
+	return int(h & (certCacheShards - 1))
+}
+
+// Load looks up a DER-encoded certificate key (used by tests).
+func (cc *certCache) Load(key string) (any, bool) {
+	s := &cc.shards[certCacheShardIdxString(key)]
+	s.mu.RLock()
+	e, ok := s.entries[key]
+	s.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return e, true
+}
+
+// Store inserts or overwrites a cache entry for key (used by tests).
+func (cc *certCache) Store(key string, val any) {
+	e := val.(*cacheEntry)
+	s := &cc.shards[certCacheShardIdxString(key)]
+	s.mu.Lock()
+	if s.entries == nil {
+		s.entries = make(map[string]*cacheEntry)
+	}
+	s.entries[key] = e
+	s.mu.Unlock()
+}
 
 // certHandles batches the cache references held by a single Conn or
 // SessionState. A single finalizer releases every reference at once when the
 // owner becomes unreachable, instead of the upstream per-certificate finalizer.
 //
-// Upstream wraps each certificate in an 8-byte activeCert handle with its own
-// runtime.SetFinalizer, which allocates one object and one finalizer per
-// certificate per handshake. At high connection churn these handles dominate
-// the live object count (a dae heap profile showed 65% of all live objects were
-// 8-byte cert handles) and each finalizer pins its object for an extra GC
-// cycle. Batching keeps identical reference-counting semantics with a single
-// allocation and finalizer per owner.
+// inline holds up to 4 certificate entries directly inside the struct so typical
+// TLS certificate chains (1-4 certs) require zero separate slice allocations.
 type certHandles struct {
 	cache    *certCache
 	entries  []*cacheEntry
+	inline   [4]*cacheEntry
 	released bool
 }
 
@@ -58,6 +108,7 @@ type certHandles struct {
 // on an error path.
 func (cc *certCache) newCertHandles() *certHandles {
 	h := &certHandles{cache: cc}
+	h.entries = h.inline[:0]
 	runtime.SetFinalizer(h, (*certHandles).release)
 	return h
 }
@@ -81,12 +132,20 @@ func (h *certHandles) release() {
 			h.cache.evict(e)
 		}
 	}
+	clear(h.entries)
 	h.entries = nil
 }
 
-// evict removes a cacheEntry from the cache.
+// evict removes a cacheEntry from the cache only if it is still the active
+// entry for its DER key.
 func (cc *certCache) evict(e *cacheEntry) {
-	cc.CompareAndDelete(string(e.cert.Raw), e)
+	der := e.cert.Raw
+	s := &cc.shards[certCacheShardIdxBytes(der)]
+	s.mu.Lock()
+	if s.entries[string(der)] == e {
+		delete(s.entries, string(der))
+	}
+	s.mu.Unlock()
 }
 
 // newCert returns a x509.Certificate parsed from der, interned in the cache. If
@@ -96,8 +155,12 @@ func (cc *certCache) evict(e *cacheEntry) {
 // reference. The parsed certificate is accessed via entry.cert and must not be
 // mutated.
 func (cc *certCache) newCert(der []byte) (*cacheEntry, error) {
-	if entry, ok := cc.Load(string(der)); ok {
-		return entry.(*cacheEntry), nil
+	s := &cc.shards[certCacheShardIdxBytes(der)]
+	s.mu.RLock()
+	entry := s.entries[string(der)]
+	s.mu.RUnlock()
+	if entry != nil {
+		return entry, nil
 	}
 
 	cert, err := x509.ParseCertificate(der)
@@ -105,9 +168,16 @@ func (cc *certCache) newCert(der []byte) (*cacheEntry, error) {
 		return nil, err
 	}
 
-	entry := &cacheEntry{cert: cert}
-	if e, loaded := cc.LoadOrStore(string(der), entry); loaded {
-		return e.(*cacheEntry), nil
+	entry = &cacheEntry{cert: cert}
+	s.mu.Lock()
+	if s.entries == nil {
+		s.entries = make(map[string]*cacheEntry)
 	}
+	if existing := s.entries[string(der)]; existing != nil {
+		s.mu.Unlock()
+		return existing, nil
+	}
+	s.entries[string(der)] = entry
+	s.mu.Unlock()
 	return entry, nil
 }
