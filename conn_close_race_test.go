@@ -319,3 +319,110 @@ func TestCloseAbandonsBuffersWhenReaderNeverReleases(t *testing.T) {
 		t.Fatal("abandoned rawInput was recycled after the reader released")
 	}
 }
+
+func TestUConnCloseRawHelloOwnership(t *testing.T) {
+	var mu sync.Mutex
+	pooled := make(map[*byte]int)
+
+	origGet, origPut := GetBuffer, PutBuffer
+	t.Cleanup(func() {
+		SetBufferPool(origGet, origPut)
+	})
+	SetBufferPool(
+		func(size int) []byte {
+			b := make([]byte, size)
+			if size > 0 {
+				mu.Lock()
+				pooled[&b[0]] = 1
+				mu.Unlock()
+			}
+			return b
+		},
+		func(b []byte) {
+			if cap(b) == 0 {
+				return
+			}
+			ptr := &b[:1][0]
+			mu.Lock()
+			defer mu.Unlock()
+			cnt, ok := pooled[ptr]
+			if !ok {
+				t.Errorf("PutBuffer called with non-pooled buffer (len=%d cap=%d)", len(b), cap(b))
+				return
+			}
+			if cnt <= 0 {
+				t.Errorf("PutBuffer called more than once for buffer %p", ptr)
+				return
+			}
+			pooled[ptr] = cnt - 1
+		},
+	)
+
+	t.Run("concurrent_close", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		uc := UClient(c1, &Config{ServerName: "example.com"}, HelloChrome_Auto)
+		if err := uc.BuildHandshakeState(); err != nil {
+			t.Fatalf("BuildHandshakeState: %v", err)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = uc.Close()
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("close_races_handshake", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		uc := UClient(c1, &Config{ServerName: "example.com", InsecureSkipVerify: true}, HelloChrome_Auto)
+		hsDone := make(chan error, 1)
+		go func() {
+			hsDone <- uc.Handshake()
+		}()
+		// Read the ClientHello bytes so handshake is actively in flight waiting for ServerHello.
+		buf := make([]byte, 4096)
+		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c2.Read(buf); err != nil {
+			t.Fatalf("peer read ClientHello: %v", err)
+		}
+		_ = uc.Close()
+		<-hsDone
+		// A second Close must not resurrect or double-put Hello.Raw.
+		_ = uc.Close()
+		if uc.HandshakeState.Hello.Raw != nil {
+			t.Fatal("HandshakeState.Hello.Raw still populated after handshake abort and Close")
+		}
+	})
+
+	t.Run("hello_golang_non_pooled", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		uc := UClient(c1, &Config{ServerName: "example.com"}, HelloGolang)
+		if err := uc.BuildHandshakeState(); err != nil {
+			t.Fatalf("BuildHandshakeState: %v", err)
+		}
+		uc.HandshakeState.Hello.Raw = []byte("non-pooled-client-hello")
+		_ = uc.Close()
+	})
+
+	t.Run("nil_hello", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		uc := UClient(c1, &Config{ServerName: "example.com"}, HelloChrome_Auto)
+		uc.HandshakeState.Hello = nil
+		_ = uc.Close()
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	for ptr, cnt := range pooled {
+		if cnt != 0 {
+			t.Errorf("pooled buffer %p leaked with remaining count %d", ptr, cnt)
+		}
+	}
+}

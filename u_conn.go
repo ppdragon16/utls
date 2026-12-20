@@ -15,6 +15,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/refraction-networking/utls/internal/hkdf"
 
@@ -58,6 +59,15 @@ type UConn struct {
 
 	// echCtx is the echContex returned by makeClientHello()
 	echCtx *echClientContext
+
+	// rawHelloMu guards rawHelloBuf, inHandshake, and helloClosed so
+	// MarshalClientHelloNoECH's pooled ClientHello buffer is never double-put,
+	// freed while clientHandshake is reading hello.original, or confused with a
+	// non-pooled Hello.Raw (such as HelloGolang's).
+	rawHelloMu  sync.Mutex
+	rawHelloBuf []byte
+	inHandshake bool
+	helloClosed bool
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -372,6 +382,8 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	c.in.Lock()
 	defer c.in.Unlock()
 
+	defer c.enterHandshake()()
+
 	// [uTLS section begins]
 	if c.isClient {
 		err := c.BuildHandshakeState()
@@ -614,6 +626,9 @@ func (uconn *UConn) MarshalClientHello() error {
 // ECH extension present.
 func (uconn *UConn) MarshalClientHelloNoECH() error {
 	hello := uconn.HandshakeState.Hello
+	if hello == nil {
+		return errors.New("utls: nil HandshakeState.Hello")
+	}
 	headerLength := 2 + 32 + 1 + len(hello.SessionId) +
 		2 + len(hello.CipherSuites)*2 +
 		1 + len(hello.CompressionMethods)
@@ -645,10 +660,7 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 		helloLen += 2 + extensionsLen // 2 bytes for extensions' length
 	}
 
-	if hello.Raw != nil {
-		putBuf(hello.Raw)
-		hello.Raw = nil
-	}
+	uconn.releaseRawHelloBuf()
 
 	//raw := make([]byte, 0, helloLen+4)
 	rawBuf := getBuf(helloLen + 4)
@@ -688,17 +700,74 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 			". Got: " + strconv.Itoa(len(raw)))
 	}
 
-	hello.Raw = raw
+	uconn.setRawHelloBuf(raw)
 	return nil
 }
 
-func (uconn *UConn) Close() error {
-	hello := uconn.HandshakeState.Hello
-	if hello.Raw != nil {
-		putBuf(hello.Raw)
-		hello.Raw = nil
+func (uconn *UConn) takeRawHelloBufLocked() []byte {
+	buf := uconn.rawHelloBuf
+	uconn.rawHelloBuf = nil
+	if buf != nil && uconn.HandshakeState.Hello != nil &&
+		len(uconn.HandshakeState.Hello.Raw) > 0 &&
+		&uconn.HandshakeState.Hello.Raw[0] == &buf[0] {
+		uconn.HandshakeState.Hello.Raw = nil
 	}
-	return uconn.Conn.Close()
+	return buf
+}
+
+func (uconn *UConn) releaseRawHelloBuf() {
+	uconn.rawHelloMu.Lock()
+	buf := uconn.takeRawHelloBufLocked()
+	uconn.rawHelloMu.Unlock()
+	if buf != nil {
+		putBuf(buf)
+	}
+}
+
+func (uconn *UConn) setRawHelloBuf(raw []byte) {
+	uconn.rawHelloMu.Lock()
+	old := uconn.takeRawHelloBufLocked()
+	uconn.rawHelloBuf = raw
+	if uconn.HandshakeState.Hello != nil {
+		uconn.HandshakeState.Hello.Raw = raw
+	}
+	uconn.rawHelloMu.Unlock()
+	if old != nil {
+		putBuf(old)
+	}
+}
+
+func (uconn *UConn) enterHandshake() func() {
+	uconn.rawHelloMu.Lock()
+	uconn.inHandshake = true
+	uconn.rawHelloMu.Unlock()
+	return func() {
+		var buf []byte
+		uconn.rawHelloMu.Lock()
+		uconn.inHandshake = false
+		if uconn.helloClosed {
+			buf = uconn.takeRawHelloBufLocked()
+		}
+		uconn.rawHelloMu.Unlock()
+		if buf != nil {
+			putBuf(buf)
+		}
+	}
+}
+
+func (uconn *UConn) Close() error {
+	err := uconn.Conn.Close()
+	var buf []byte
+	uconn.rawHelloMu.Lock()
+	uconn.helloClosed = true
+	if !uconn.inHandshake {
+		buf = uconn.takeRawHelloBufLocked()
+	}
+	uconn.rawHelloMu.Unlock()
+	if buf != nil {
+		putBuf(buf)
+	}
+	return err
 }
 
 // get current state of cipher and encrypt zeros to get keystream
@@ -967,6 +1036,8 @@ func (c *UConn) handleRenegotiation() error {
 	defer c.handshakeMutex.Unlock()
 
 	c.isHandshakeComplete.Store(false)
+
+	defer c.enterHandshake()()
 
 	// [uTLS section begins]
 	if err = c.BuildHandshakeState(); err != nil {
