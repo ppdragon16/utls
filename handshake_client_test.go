@@ -1477,6 +1477,12 @@ var hostnameInSNITests = []struct {
 	{"::1%lo0", ""}, // with zone identifier
 	{"[::1]", ""},   // as per RFC 5952 we allow the [] style as IPv6 literal
 	{"[::1%lo0]", ""},
+
+	// Non-IP strings that look numeric or contain colons
+	{"1.2", "1.2"},
+	{"999.999.999.999", "999.999.999.999"},
+	{"1.2.3.4.5", "1.2.3.4.5"},
+	{"foo:bar", "foo:bar"},
 }
 
 func TestHostnameInSNI(t *testing.T) {
@@ -1512,6 +1518,44 @@ func TestHostnameInSNI(t *testing.T) {
 		if m.serverName != tt.out {
 			t.Errorf("expected %q not found in ClientHello: %x", tt.out, record)
 		}
+	}
+}
+
+func TestSNIExtensionMutationAndSetSNI(t *testing.T) {
+	ext := &SNIExtension{ServerName: "first.example"}
+	if got, want := ext.Len(), 9+len("first.example"); got != want {
+		t.Fatalf("initial Len() = %d, want %d", got, want)
+	}
+	ext.ServerName = "second.example.org"
+	if got, want := ext.Len(), 9+len("second.example.org"); got != want {
+		t.Fatalf("updated Len() = %d, want %d", got, want)
+	}
+	buf := make([]byte, ext.Len())
+	n, err := ext.Read(buf)
+	if err != io.EOF || n != len(buf) {
+		t.Fatalf("Read() = (%d, %v), want (%d, io.EOF)", n, err, len(buf))
+	}
+	if string(buf[9:]) != "second.example.org" {
+		t.Fatalf("Read() host = %q, want %q", string(buf[9:]), "second.example.org")
+	}
+
+	c, s := localPipe(t)
+	defer s.Close()
+	uc := UClient(c, &Config{ServerName: "initial.example"}, HelloChrome_Auto)
+	defer uc.Close()
+	if err := uc.BuildHandshakeState(); err != nil {
+		t.Fatalf("BuildHandshakeState: %v", err)
+	}
+	uc.SetSNI("updated.example.net")
+	if err := uc.MarshalClientHello(); err != nil {
+		t.Fatalf("MarshalClientHello: %v", err)
+	}
+	var m clientHelloMsg
+	if !m.unmarshal(uc.HandshakeState.Hello.Raw) {
+		t.Fatal("failed to unmarshal updated ClientHello")
+	}
+	if m.serverName != "updated.example.net" {
+		t.Fatalf("marshaled SNI = %q, want %q", m.serverName, "updated.example.net")
 	}
 }
 
