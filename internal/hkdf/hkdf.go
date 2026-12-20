@@ -160,9 +160,14 @@ func hmacSum(k hashKind, key, data, out []byte) []byte {
 	blockSize := k.blockSize()
 	hashLen := k.size()
 
-	// For TLS 1.3, all HMAC keys are hash outputs (<= 48 bytes) which
-	// never exceed SHA-256's block size (64) or SHA-384's (128), so we
-	// skip RFC 2104's key-hashing step.
+	// RFC 2104, Section 2: keys longer than the hash block size are hashed first.
+	var keyBuf [64]byte
+	if len(key) > blockSize {
+		kh := getHashFromPool(k)
+		kh.Write(key)
+		key = kh.Sum(keyBuf[:0])
+		putHashToPool(kh, k)
+	}
 
 	// Build padded ipad/opad.
 	ipad := GetBufOrMake(blockSize)
