@@ -197,11 +197,10 @@ func (b *Builder) addLengthPrefixed(lenLen int, isASN1 bool, f BuilderContinuati
 	}
 
 	offset := len(b.result)
-	if len(b.result)+lenLen < lenLen {
-		b.err = errors.New("cryptobyte: length overflow")
+	b.add(b.scratch[:lenLen]...)
+	if b.err != nil {
 		return
 	}
-	b.result = append(b.result, b.scratch[:lenLen]...)
 
 	if b.inContinuation == nil {
 		b.inContinuation = new(bool)
@@ -234,6 +233,7 @@ func (b *Builder) flushChild() {
 	defer func() {
 		child.result = nil
 		child.err = nil
+		child.inContinuation = nil
 		builderPool.Put(child)
 	}()
 
@@ -282,7 +282,11 @@ func (b *Builder) flushChild() {
 		child.result[child.offset] = lenByte
 		extraBytes := int(lenLen - 1)
 		if extraBytes != 0 {
-			child.add(make([]byte, extraBytes)...)
+			child.add(child.scratch[:extraBytes]...)
+			if child.err != nil {
+				b.err = child.err
+				return
+			}
 			childStart := child.offset + child.pendingLenLen
 			copy(child.result[childStart+extraBytes:], child.result[childStart:])
 		}
@@ -316,6 +320,7 @@ func (b *Builder) add(bytes ...byte) {
 	}
 	if len(b.result)+len(bytes) < len(bytes) {
 		b.err = errors.New("cryptobyte: length overflow")
+		return
 	}
 	if b.fixedSize && len(b.result)+len(bytes) > cap(b.result) {
 		b.err = errors.New("cryptobyte: Builder is exceeding its fixed-size buffer")
