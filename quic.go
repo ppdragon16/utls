@@ -243,12 +243,14 @@ func (q *QUICConn) NextEvent() QUICEvent {
 // Close closes the connection and stops any in-progress handshake.
 func (q *QUICConn) Close() error {
 	if q.conn.quic.cancel == nil {
+		q.conn.Close()
 		return nil // never started
 	}
 	q.conn.quic.cancel()
 	for range q.conn.quic.blockedc {
 		// Wait for the handshake goroutine to return.
 	}
+	q.conn.Close()
 	return q.conn.handshakeErr
 }
 

@@ -624,3 +624,75 @@ func testQUICEarlyDataDeclined(t *testing.T, server bool) {
 		t.Errorf("server received early data read secret")
 	}
 }
+
+func TestUQUICConnClose(t *testing.T) {
+	origBuf := NewBytesBufferFunc
+	t.Cleanup(func() { NewBytesBufferFunc = origBuf })
+	NewBytesBufferFunc = func() BytesBuffer { return &testPooled{} }
+
+	cfg := &QUICConfig{
+		TLSConfig: &Config{
+			ServerName:         "example.com",
+			MinVersion:         VersionTLS13,
+			InsecureSkipVerify: true,
+		},
+	}
+
+	// Closing before Start must not panic and should recycle buffers.
+	unstarted := UQUICClient(cfg, HelloChrome_Auto)
+	unstartedRaw := unstarted.conn.rawInput.(*testPooled)
+	unstartedHand := unstarted.conn.hand.(*testPooled)
+	if err := unstarted.Close(); err != nil {
+		t.Fatalf("unstarted.Close() = %v, want nil", err)
+	}
+	if !unstartedRaw.wasRecycled() || !unstartedHand.wasRecycled() {
+		t.Fatalf("unstarted UQUICConn buffers not recycled: raw=%v hand=%v",
+			unstartedRaw.wasRecycled(), unstartedHand.wasRecycled())
+	}
+
+	// Closing after Start must not panic on nil underlying net.Conn and must recycle buffers.
+	q := UQUICClient(cfg, HelloChrome_Auto)
+	rawBuf := q.conn.rawInput.(*testPooled)
+	handBuf := q.conn.hand.(*testPooled)
+	if err := q.Start(context.Background()); err != nil {
+		t.Fatalf("q.Start() = %v", err)
+	}
+	q.SetTransportParameters([]byte{})
+	_ = q.Close()
+	if !rawBuf.wasRecycled() || !handBuf.wasRecycled() {
+		t.Fatalf("started UQUICConn buffers not recycled: raw=%v hand=%v",
+			rawBuf.wasRecycled(), handBuf.wasRecycled())
+	}
+}
+
+func TestQUICConnCloseRecyclesBuffers(t *testing.T) {
+	origBuf := NewBytesBufferFunc
+	t.Cleanup(func() { NewBytesBufferFunc = origBuf })
+	NewBytesBufferFunc = func() BytesBuffer { return &testPooled{} }
+
+	cliCfg := &QUICConfig{TLSConfig: testConfig.Clone()}
+	cliCfg.TLSConfig.MinVersion = VersionTLS13
+	srvCfg := &QUICConfig{TLSConfig: testConfig.Clone()}
+	srvCfg.TLSConfig.MinVersion = VersionTLS13
+
+	cli := newTestQUICClient(t, cliCfg)
+	cli.conn.SetTransportParameters(nil)
+	srv := newTestQUICServer(t, srvCfg)
+	srv.conn.SetTransportParameters(nil)
+	cliRaw := cli.conn.conn.rawInput.(*testPooled)
+	cliHand := cli.conn.conn.hand.(*testPooled)
+	srvRaw := srv.conn.conn.rawInput.(*testPooled)
+	srvHand := srv.conn.conn.hand.(*testPooled)
+
+	if err := runTestQUICConnection(context.Background(), cli, srv, nil); err != nil {
+		t.Fatalf("runTestQUICConnection failed: %v", err)
+	}
+	cli.conn.Close()
+	srv.conn.Close()
+	if !cliRaw.wasRecycled() || !cliHand.wasRecycled() {
+		t.Fatalf("QUIC client buffers not recycled: raw=%v hand=%v", cliRaw.wasRecycled(), cliHand.wasRecycled())
+	}
+	if !srvRaw.wasRecycled() || !srvHand.wasRecycled() {
+		t.Fatalf("QUIC server buffers not recycled: raw=%v hand=%v", srvRaw.wasRecycled(), srvHand.wasRecycled())
+	}
+}

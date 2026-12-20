@@ -1521,6 +1521,9 @@ func (c *Conn) Close() error {
 			break
 		}
 	}
+	if c.conn == nil {
+		return nil
+	}
 	if x != 0 {
 		// io.Writer and io.Closer should not be used concurrently.
 		// If Close is called while a Write is currently in-flight,

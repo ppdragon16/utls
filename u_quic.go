@@ -85,6 +85,7 @@ func (q *UQUICConn) NextEvent() QUICEvent {
 // Close closes the connection and stops any in-progress handshake.
 func (q *UQUICConn) Close() error {
 	if q.conn.quic.cancel == nil {
+		q.conn.Close()
 		return nil // never started
 	}
 	q.conn.quic.cancel()
