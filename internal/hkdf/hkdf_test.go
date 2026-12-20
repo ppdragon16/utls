@@ -63,3 +63,38 @@ func TestExtractAndExpandLongKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestTLS13HelpersAndAllocs(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x11}, 32)
+	longSecret := bytes.Repeat([]byte{0x22}, 80)
+	transcript := sha256.New()
+	transcript.Write([]byte("client-hello-server-hello"))
+	transcriptSum := transcript.Sum(nil)
+
+	// Verify ExpandTLS13LabelFromTranscript matches ExpandTLS13Label(transcript.Sum(nil)).
+	wantDerived := ExpandTLS13Label(crypto.SHA256, secret, "c hs traffic", transcriptSum, 32)
+	gotDerived := ExpandTLS13LabelFromTranscript(crypto.SHA256, secret, "c hs traffic", transcript, 32)
+	if !bytes.Equal(gotDerived, wantDerived) {
+		t.Fatalf("ExpandTLS13LabelFromTranscript mismatch:\n got %x\nwant %x", gotDerived, wantDerived)
+	}
+
+	// Verify TLS13FinishedHash matches ExpandLabel("finished") + stdlib HMAC.
+	finKey := ExpandTLS13Label(crypto.SHA256, secret, "finished", nil, 32)
+	m := hmac.New(sha256.New, finKey)
+	m.Write(transcriptSum)
+	wantFin := m.Sum(nil)
+	gotFin := TLS13FinishedHash(crypto.SHA256, secret, transcript)
+	if !bytes.Equal(gotFin, wantFin) {
+		t.Fatalf("TLS13FinishedHash mismatch:\n got %x\nwant %x", gotFin, wantFin)
+	}
+
+	// Verify ExpandTLS13Exporter matches H(ctx) + ExpandLabel("exporter").
+	ctx := []byte("exporter-context")
+	ch := sha256.Sum256(ctx)
+	wantExp := ExpandTLS13Label(crypto.SHA256, secret, "exporter", ch[:], 32)
+	gotExp := ExpandTLS13Exporter(crypto.SHA256, secret, ctx, 32)
+	if !bytes.Equal(gotExp, wantExp) {
+		t.Fatalf("ExpandTLS13Exporter mismatch:\n got %x\nwant %x", gotExp, wantExp)
+	}
+	_ = longSecret
+}

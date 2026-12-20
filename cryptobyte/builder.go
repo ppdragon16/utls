@@ -32,9 +32,10 @@ type Builder struct {
 	child          *Builder
 	offset         int
 	pendingLenLen  int
-	pendingIsASN1  bool
-	inContinuation *bool
-	scratch        [4]byte // zero-alloc scratch for length prefixes
+	pendingIsASN1     bool
+	inContinuation    *bool
+	inContinuationVal bool
+	scratch           [4]byte // zero-alloc scratch for length prefixes
 }
 
 // NewBuilder creates a Builder that appends its output to the given buffer.
@@ -203,7 +204,8 @@ func (b *Builder) addLengthPrefixed(lenLen int, isASN1 bool, f BuilderContinuati
 	}
 
 	if b.inContinuation == nil {
-		b.inContinuation = new(bool)
+		b.inContinuationVal = false
+		b.inContinuation = &b.inContinuationVal
 	}
 
 	child := builderPool.Get().(*Builder)
@@ -234,6 +236,7 @@ func (b *Builder) flushChild() {
 		child.result = nil
 		child.err = nil
 		child.inContinuation = nil
+		child.inContinuationVal = false
 		builderPool.Put(child)
 	}()
 

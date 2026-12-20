@@ -1,9 +1,11 @@
-// Package hkdf implements HKDF (RFC 5869) with buffer and hash pool support.
+// Package hkdf implements HKDF (RFC 5869) with pooled per-hash state.
 //
 // Unlike crypto/hkdf, this implementation avoids internal heap allocations
-// by using externally injected buffer get/put functions and pooled hash
-// objects. The TLS 1.3 key schedule calls Extract/Expand ~16 times per
-// handshake; each call previously allocated 3+ hashes via stdlib.
+// and buffer-pool lock traffic by pooling a single hkdfState (containing one
+// reusable hash.Hash and fixed-size ipad/opad/digest/label buffers) per hash
+// kind. The TLS 1.3 key schedule calls Extract/Expand ~16 times per handshake;
+// each call now performs a single sync.Pool Get/Put and allocates only the
+// returned key/secret slice.
 package hkdf
 
 import (
@@ -12,6 +14,7 @@ import (
 	"crypto/sha512"
 	fips140 "hash"
 	"sync"
+	"unsafe"
 )
 
 // GetBuffer, if non-nil, is used instead of make([]byte, size) for temporary
@@ -21,11 +24,29 @@ var GetBuffer func(int) []byte
 // PutBuffer, if non-nil, returns a scratch buffer obtained via GetBuffer.
 var PutBuffer func([]byte)
 
-// Hash pool: SHA-256 and SHA-384 are the only hashes used in TLS 1.3.
+// hkdfState holds all scratch buffers and a single reusable hash.Hash needed
+// for HMAC, HKDF-Extract, HKDF-Expand, and TLS 1.3 ExpandLabel. Because the
+// struct is pooled on the heap, slicing its fields for hash.Hash interface
+// calls never triggers escape allocations.
+type hkdfState struct {
+	h        fips140.Hash
+	ipad     [128]byte
+	opad     [128]byte
+	digest   [64]byte
+	prev     [64]byte
+	keyBuf   [64]byte
+	labelBuf [516]byte // max TLS 1.3 HkdfLabel is 2 + 1 + 255 + 1 + 255 = 514 bytes
+	ctr      [1]byte
+}
+
+// Per-hash state pools: SHA-256 and SHA-384 are the only hashes used in TLS 1.3.
 var (
-	sha256Pool = sync.Pool{New: func() any { return sha256.New() }}
-	sha384Pool = sync.Pool{New: func() any { return sha512.New384() }}
+	sha256StatePool = sync.Pool{New: func() any { return &hkdfState{h: sha256.New()} }}
+	sha384StatePool = sync.Pool{New: func() any { return &hkdfState{h: sha512.New384()} }}
 )
+
+// zeroBuf is a static read-only zero buffer used for nil salt/IKM in HKDF-Extract.
+var zeroBuf [64]byte
 
 type hashKind uint8
 
@@ -68,37 +89,133 @@ func hashKindForHash(h crypto.Hash) hashKind {
 	}
 }
 
-// getHashFromPool returns a reset hash from the pool.
-func getHashFromPool(k hashKind) fips140.Hash {
+func getState(k hashKind) *hkdfState {
 	switch k {
 	case hashSHA256:
-		h := sha256Pool.Get().(fips140.Hash)
-		h.Reset()
-		return h
+		return sha256StatePool.Get().(*hkdfState)
 	case hashSHA384:
-		h := sha384Pool.Get().(fips140.Hash)
-		h.Reset()
-		return h
+		return sha384StatePool.Get().(*hkdfState)
 	default:
 		panic("hkdf: unknown hash kind")
 	}
 }
 
-// putHashToPool resets and returns a hash to the pool.
-func putHashToPool(h fips140.Hash, k hashKind) {
-	if h == nil {
-		return
-	}
+func putState(st *hkdfState, k hashKind) {
+	blockSize := k.blockSize()
+	hashLen := k.size()
+	st.h.Reset()
+	clear(st.ipad[:blockSize])
+	clear(st.opad[:blockSize])
+	clear(st.digest[:hashLen])
+	clear(st.prev[:hashLen])
+	clear(st.keyBuf[:hashLen])
 	switch k {
 	case hashSHA256:
-		h.Reset()
-		sha256Pool.Put(h)
+		sha256StatePool.Put(st)
 	case hashSHA384:
-		h.Reset()
-		sha384Pool.Put(h)
+		sha384StatePool.Put(st)
 	default:
 		panic("hkdf: unknown hash kind")
 	}
+}
+
+// initKey populates st.ipad and st.opad for key per RFC 2104, Section 2.
+func (st *hkdfState) initKey(key []byte, blockSize int) {
+	if len(key) > blockSize {
+		st.h.Reset()
+		st.h.Write(key)
+		key = st.h.Sum(st.keyBuf[:0])
+	}
+	for i := 0; i < len(key); i++ {
+		st.ipad[i] = key[i] ^ 0x36
+		st.opad[i] = key[i] ^ 0x5c
+	}
+	for i := len(key); i < blockSize; i++ {
+		st.ipad[i] = 0x36
+		st.opad[i] = 0x5c
+	}
+}
+
+// expandInto writes HKDF-Expand(prk, info, len(out)) into out using st.
+func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
+	hashLen := k.size()
+	blockSize := k.blockSize()
+
+	n := (len(out) + hashLen - 1) / hashLen
+	if n > 255 {
+		panic("hkdf: requested key length too large")
+	}
+	if n == 0 {
+		return
+	}
+
+	st.initKey(prk, blockSize)
+
+	var prev []byte
+	for i := 1; i <= n; i++ {
+		// T(i) = HMAC-Hash(PRK, T(i-1) || info || byte(i))
+		st.h.Reset()
+		st.h.Write(st.ipad[:blockSize])
+		if len(prev) > 0 {
+			st.h.Write(prev)
+		}
+		if len(info) > 0 {
+			st.h.Write(info)
+		}
+		st.ctr[0] = byte(i)
+		st.h.Write(st.ctr[:1])
+		innerSum := st.h.Sum(st.digest[:0])
+
+		st.h.Reset()
+		st.h.Write(st.opad[:blockSize])
+		st.h.Write(innerSum)
+		prev = st.h.Sum(st.prev[:0])
+		copy(out[(i-1)*hashLen:], prev)
+	}
+}
+
+func buildTLS13Label(st *hkdfState, label string, context []byte, length int) []byte {
+	if len("tls13 ")+len(label) > 255 || len(context) > 255 {
+		panic("tls13: label or context too long")
+	}
+	b := st.labelBuf[:0]
+	b = append(b, byte(length>>8), byte(length))
+	b = append(b, byte(len("tls13 ")+len(label)))
+	b = append(b, "tls13 "...)
+	b = append(b, label...)
+	b = append(b, byte(len(context)))
+	b = append(b, context...)
+	return b
+}
+
+// ZeroHashLen returns a read-only zero slice of h.Size() bytes.
+// Callers must not modify the returned slice.
+func ZeroHashLen(h crypto.Hash) []byte {
+	return zeroBuf[:hashKindForHash(h).size()]
+}
+
+// HMAC computes HMAC-Hash(key, data) using a pooled hkdfState.
+func HMAC(h crypto.Hash, key, data []byte) []byte {
+	kind := hashKindForHash(h)
+	blockSize := kind.blockSize()
+	hashLen := kind.size()
+
+	st := getState(kind)
+	st.initKey(key, blockSize)
+
+	st.h.Reset()
+	st.h.Write(st.ipad[:blockSize])
+	st.h.Write(data)
+	innerSum := st.h.Sum(st.digest[:0])
+
+	st.h.Reset()
+	st.h.Write(st.opad[:blockSize])
+	st.h.Write(innerSum)
+	out := make([]byte, 0, hashLen)
+	out = st.h.Sum(out)
+
+	putState(st, kind)
+	return out
 }
 
 // Extract implements HKDF-Extract(salt, IKM) -> PRK (RFC 5869, Section 2.2).
@@ -106,14 +223,14 @@ func Extract(h crypto.Hash, secret, salt []byte) []byte {
 	kind := hashKindForHash(h)
 	if salt == nil {
 		// Use zeros of hash length as the default salt.
-		salt = make([]byte, kind.size())
+		salt = zeroBuf[:kind.size()]
 	}
-	return hmacSum(kind, salt, secret, nil)
+	return HMAC(h, salt, secret)
 }
 
-// Expand implements HKDF-Expand(PRK, info, L) -> OKM (RFC 5869, Section 2.3).
-// For TLS 1.3, L is always <= hash length so n is always 1.
-func Expand(h crypto.Hash, prk []byte, info string, keyLength int) []byte {
+// ExpandBytes implements HKDF-Expand(PRK, info, L) -> OKM (RFC 5869, Section 2.3)
+// taking info as a []byte without string conversion allocation.
+func ExpandBytes(h crypto.Hash, prk, info []byte, keyLength int) []byte {
 	kind := hashKindForHash(h)
 	hashLen := kind.size()
 
@@ -123,85 +240,98 @@ func Expand(h crypto.Hash, prk []byte, info string, keyLength int) []byte {
 	}
 
 	// out is always heap-allocated: the caller receives a long-lived secret
-	// or key that lives for the connection lifetime. Using a pooled buffer
-	// here would leak the buffer since callers never Put it back.
+	// or key that lives for the connection lifetime.
 	out := make([]byte, keyLength)
-
-	// For TLS 1.3, n is always 1 (keyLength <= hashLen).
-	// info is small — stack-allocated by the compiler in most cases.
-	// prevBuf is reused across iterations: the old prev is fully copied
-	// into scratch before hmacSum overwrites prevBuf, so no aliasing issue.
-	var prevBuf []byte
-	var prev []byte
-	for i := 1; i <= n; i++ {
-		// T(i) = HMAC-Hash(PRK, T(i-1) || info || byte(i))
-		scratch := GetBufOrMake(len(prev) + len(info) + 1)
-		scratch = scratch[:0]
-		scratch = append(scratch, prev...)
-		scratch = append(scratch, info...)
-		scratch = append(scratch, byte(i))
-		if prevBuf == nil {
-			prevBuf = GetBufOrMake(hashLen)[:0]
-		}
-		prev = hmacSum(kind, prk, scratch, prevBuf)
-		PutBufIfSet(scratch)
-		copy(out[(i-1)*hashLen:], prev)
+	if n == 0 {
+		return out
 	}
-	PutBufIfSet(prevBuf)
 
+	st := getState(kind)
+	st.expandInto(kind, prk, info, out)
+	putState(st, kind)
 	return out
 }
 
-// hmacSum computes HMAC-Hash(key, data) and writes the MAC to out.
-// If out has sufficient capacity, the result is appended in-place without
-// allocation; otherwise a new allocation occurs. The inner hash scratch is
-// always obtained from the buffer pool.
-func hmacSum(k hashKind, key, data, out []byte) []byte {
-	blockSize := k.blockSize()
-	hashLen := k.size()
-
-	// RFC 2104, Section 2: keys longer than the hash block size are hashed first.
-	var keyBuf [64]byte
-	if len(key) > blockSize {
-		kh := getHashFromPool(k)
-		kh.Write(key)
-		key = kh.Sum(keyBuf[:0])
-		putHashToPool(kh, k)
+// Expand implements HKDF-Expand(PRK, info, L) -> OKM (RFC 5869, Section 2.3).
+func Expand(h crypto.Hash, prk []byte, info string, keyLength int) []byte {
+	var infoBytes []byte
+	if len(info) > 0 {
+		infoBytes = unsafe.Slice(unsafe.StringData(info), len(info))
 	}
+	return ExpandBytes(h, prk, infoBytes, keyLength)
+}
 
-	// Build padded ipad/opad.
-	ipad := GetBufOrMake(blockSize)
-	opad := GetBufOrMake(blockSize)
-	defer PutBufIfSet(ipad)
-	defer PutBufIfSet(opad)
+// ExpandTLS13Label implements RFC 8446 Section 7.1 HKDF-Expand-Label using a
+// single pooled hkdfState (0 temporary allocations).
+func ExpandTLS13Label(h crypto.Hash, secret []byte, label string, context []byte, length int) []byte {
+	kind := hashKindForHash(h)
+	st := getState(kind)
+	info := buildTLS13Label(st, label, context, length)
+	out := make([]byte, length)
+	st.expandInto(kind, secret, info, out)
+	putState(st, kind)
+	return out
+}
 
-	for i := 0; i < len(key); i++ {
-		ipad[i] = key[i] ^ 0x36
-		opad[i] = key[i] ^ 0x5c
-	}
-	for i := len(key); i < blockSize; i++ {
-		ipad[i] = 0x36
-		opad[i] = 0x5c
-	}
+// ExpandTLS13LabelFromTranscript computes HKDF-Expand-Label(secret, label,
+// transcript.Sum(), length) without allocating a slice for transcript.Sum().
+func ExpandTLS13LabelFromTranscript(h crypto.Hash, secret []byte, label string, transcript fips140.Hash, length int) []byte {
+	kind := hashKindForHash(h)
+	st := getState(kind)
+	ctx := transcript.Sum(st.digest[:0])
+	info := buildTLS13Label(st, label, ctx, length)
+	out := make([]byte, length)
+	st.expandInto(kind, secret, info, out)
+	putState(st, kind)
+	return out
+}
 
-	// Inner hash: H(ipad || data). Sum writes into a pooled scratch buffer
-	// to avoid allocation; the buffer is returned after outer.Write consumes it.
-	inner := getHashFromPool(k)
-	inner.Write(ipad)
-	inner.Write(data)
-	innerBuf := GetBufOrMake(hashLen)[:0]
-	innerSum := inner.Sum(innerBuf)
-	putHashToPool(inner, k)
+// ExpandTLS13Exporter computes HKDF-Expand-Label(secret, "exporter", H(context), length)
+// using a single pooled hkdfState.
+func ExpandTLS13Exporter(h crypto.Hash, secret []byte, context []byte, length int) []byte {
+	kind := hashKindForHash(h)
+	st := getState(kind)
+	st.h.Reset()
+	st.h.Write(context)
+	ctxHash := st.h.Sum(st.digest[:0])
+	info := buildTLS13Label(st, "exporter", ctxHash, length)
+	out := make([]byte, length)
+	st.expandInto(kind, secret, info, out)
+	putState(st, kind)
+	return out
+}
 
-	// Outer hash: H(opad || innerSum).
-	outer := getHashFromPool(k)
-	outer.Write(opad)
-	outer.Write(innerSum)
-	PutBufIfSet(innerBuf) // innerSum no longer needed
-	result := outer.Sum(out)
-	putHashToPool(outer, k)
+// TLS13FinishedHash computes HMAC(HKDF-Expand-Label(baseKey, "finished", "", hashLen),
+// transcript.Sum()) using a single pooled hkdfState and allocating only the returned MAC.
+func TLS13FinishedHash(h crypto.Hash, baseKey []byte, transcript fips140.Hash) []byte {
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+	blockSize := kind.blockSize()
 
-	return result
+	st := getState(kind)
+	// Label for "finished" with empty context is 2 + 1 + 14 + 1 = 18 bytes at labelBuf[:18].
+	info := buildTLS13Label(st, "finished", nil, hashLen)
+	finishedKey := st.labelBuf[64 : 64+hashLen]
+	st.expandInto(kind, baseKey, info, finishedKey)
+
+	transcriptSum := transcript.Sum(st.labelBuf[128:128])
+
+	st.initKey(finishedKey, blockSize)
+	clear(finishedKey)
+
+	st.h.Reset()
+	st.h.Write(st.ipad[:blockSize])
+	st.h.Write(transcriptSum)
+	innerSum := st.h.Sum(st.digest[:0])
+
+	st.h.Reset()
+	st.h.Write(st.opad[:blockSize])
+	st.h.Write(innerSum)
+	out := make([]byte, 0, hashLen)
+	out = st.h.Sum(out)
+
+	putState(st, kind)
+	return out
 }
 
 func GetBufOrMake(size int) []byte {

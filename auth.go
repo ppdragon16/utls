@@ -13,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"io"
+	"sync"
 )
 
 // verifyHandshakeSignature verifies a signature against pre-hashed
@@ -59,9 +59,10 @@ func verifyHandshakeSignature(sigType uint8, pubkey crypto.PublicKey, hashFunc c
 	return nil
 }
 
-const (
-	serverSignatureContext = "TLS 1.3, server CertificateVerify\x00"
-	clientSignatureContext = "TLS 1.3, client CertificateVerify\x00"
+var (
+	serverSignatureContext = []byte("TLS 1.3, server CertificateVerify\x00")
+	clientSignatureContext = []byte("TLS 1.3, client CertificateVerify\x00")
+	digest64Pool           = sync.Pool{New: func() any { return new([64]byte) }}
 )
 
 var signaturePadding = []byte{
@@ -77,18 +78,20 @@ var signaturePadding = []byte{
 
 // signedMessage returns the pre-hashed (if necessary) message to be signed by
 // certificate keys in TLS 1.3. See RFC 8446, Section 4.4.3.
-func signedMessage(sigHash crypto.Hash, context string, transcript hash.Hash) []byte {
+func signedMessage(sigHash crypto.Hash, context []byte, transcript hash.Hash) []byte {
 	if sigHash == directSigning {
 		b := make([]byte, 0, len(signaturePadding)+len(context)+transcript.Size())
 		b = append(b, signaturePadding...)
 		b = append(b, context...)
-		b = append(b, transcript.Sum(nil)...)
-		return b
+		return transcript.Sum(b)
 	}
-	h := sigHash.New()
+	h := PooledHashNew(sigHash)
+	defer PooledHashPut(h)
 	h.Write(signaturePadding)
-	io.WriteString(h, context)
-	h.Write(transcript.Sum(nil))
+	h.Write(context)
+	sumBuf := digest64Pool.Get().(*[64]byte)
+	h.Write(transcript.Sum(sumBuf[:0]))
+	digest64Pool.Put(sumBuf)
 	return h.Sum(nil)
 }
 

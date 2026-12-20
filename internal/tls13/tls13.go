@@ -10,7 +10,6 @@ import (
 	"crypto"
 	fips140 "hash"
 
-	"github.com/refraction-networking/utls/internal/byteorder"
 	"github.com/refraction-networking/utls/internal/hkdf"
 )
 
@@ -28,32 +27,12 @@ var PutBuffer func([]byte)
 
 // ExpandLabel implements HKDF-Expand-Label from RFC 8446, Section 7.1.
 func ExpandLabel(hash crypto.Hash, secret []byte, label string, context []byte, length int) []byte {
-	if len("tls13 ")+len(label) > 255 || len(context) > 255 {
-		panic("tls13: label or context too long")
-	}
-	labelCap := 2 + 1 + len("tls13 ") + len(label) + 1 + len(context)
-	var hkdfLabel []byte
-	if GetBuffer != nil {
-		hkdfLabel = GetBuffer(labelCap)[:0]
-	} else {
-		hkdfLabel = make([]byte, 0, labelCap)
-	}
-	hkdfLabel = byteorder.BEAppendUint16(hkdfLabel, uint16(length))
-	hkdfLabel = append(hkdfLabel, byte(len("tls13 ")+len(label)))
-	hkdfLabel = append(hkdfLabel, "tls13 "...)
-	hkdfLabel = append(hkdfLabel, label...)
-	hkdfLabel = append(hkdfLabel, byte(len(context)))
-	hkdfLabel = append(hkdfLabel, context...)
-	result := hkdf.Expand(hash, secret, string(hkdfLabel), length)
-	if PutBuffer != nil {
-		PutBuffer(hkdfLabel)
-	}
-	return result
+	return hkdf.ExpandTLS13Label(hash, secret, label, context, length)
 }
 
 func extract(hash crypto.Hash, newSecret, currentSecret []byte) []byte {
 	if newSecret == nil {
-		newSecret = make([]byte, hash.Size())
+		newSecret = hkdf.ZeroHashLen(hash)
 	}
 	return hkdf.Extract(hash, newSecret, currentSecret)
 }
@@ -91,9 +70,9 @@ func emptyHash(h crypto.Hash) []byte {
 
 func deriveSecret(hash crypto.Hash, secret []byte, label string, transcript fips140.Hash) []byte {
 	if transcript == nil {
-		return ExpandLabel(hash, secret, label, emptyHash(hash), hash.Size())
+		return hkdf.ExpandTLS13Label(hash, secret, label, emptyHash(hash), hash.Size())
 	}
-	return ExpandLabel(hash, secret, label, transcript.Sum(nil), transcript.Size())
+	return hkdf.ExpandTLS13LabelFromTranscript(hash, secret, label, transcript, transcript.Size())
 }
 
 const (
@@ -211,9 +190,7 @@ func (s *EarlySecret) EarlyExporterMasterSecret(transcript fips140.Hash) *Export
 
 func (s *ExporterMasterSecret) Exporter(label string, context []byte, length int) []byte {
 	secret := deriveSecret(s.hash, s.secret, label, nil)
-	h := s.hash.New()
-	h.Write(context)
-	return ExpandLabel(s.hash, secret, "exporter", h.Sum(nil), length)
+	return hkdf.ExpandTLS13Exporter(s.hash, secret, context, length)
 }
 
 func TestingOnlyExporterSecret(s *ExporterMasterSecret) []byte {
