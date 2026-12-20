@@ -610,3 +610,39 @@ func TestRejectDuplicateExtensions(t *testing.T) {
 		t.Fatal("Unmarshaled ServerHello with duplicate extensions")
 	}
 }
+
+func TestMarshalHelloNoEmptyExtensionsVector(t *testing.T) {
+	var random [32]byte
+
+	ch := &clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             random[:],
+		cipherSuites:       []uint16{TLS_RSA_WITH_AES_128_GCM_SHA256},
+		compressionMethods: []uint8{compressionNone},
+	}
+	chBytes := mustMarshal(t, ch)
+	// Header(4) + vers(2) + random(32) + sessionIdLen(1) + cipherSuites(2+2) + compression(1+1) = 45
+	if len(chBytes) != 45 {
+		t.Fatalf("extension-free ClientHello len = %d, want 45 (got %x)", len(chBytes), chBytes)
+	}
+	var chCopy clientHelloMsg
+	if !chCopy.unmarshal(chBytes) {
+		t.Fatalf("failed to unmarshal extension-free ClientHello: %x", chBytes)
+	}
+
+	sh := &serverHelloMsg{
+		vers:              VersionTLS12,
+		random:            random[:],
+		cipherSuite:       TLS_RSA_WITH_AES_128_GCM_SHA256,
+		compressionMethod: compressionNone,
+	}
+	shBytes := mustMarshal(t, sh)
+	// Header(4) + vers(2) + random(32) + sessionIdLen(1) + cipherSuite(2) + compression(1) = 42
+	if len(shBytes) != 42 {
+		t.Fatalf("extension-free ServerHello len = %d, want 42 (got %x)", len(shBytes), shBytes)
+	}
+	var shCopy serverHelloMsg
+	if !shCopy.unmarshal(shBytes) {
+		t.Fatalf("failed to unmarshal extension-free ServerHello: %x", shBytes)
+	}
+}

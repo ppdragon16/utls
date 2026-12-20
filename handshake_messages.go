@@ -125,7 +125,10 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			body.AddBytes(m.compressionMethods)
 		})
 
-		// Extensions built directly into passed-in b (zero-alloc)
+		// Extensions built directly into passed-in b (zero-alloc).
+		// RFC 5246, Section 7.4.1.4 forbids an empty extensions vector;
+		// unwind the 2-byte length prefix if no extension was written.
+		var emptyExts bool
 		body.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 			if len(m.serverName) > 0 {
 				// RFC 6066, Section 3
@@ -377,7 +380,13 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 					})
 				})
 			}
+			if extBytes, err := exts.Bytes(); err == nil && len(extBytes) == 2 {
+				emptyExts = true
+			}
 		})
+		if emptyExts {
+			body.Unwrite(2)
+		}
 	})
 
 	return nil
@@ -787,7 +796,10 @@ func (m *serverHelloMsg) marshalTo(b *cryptobyte.Builder) error {
 		body.AddUint16(m.cipherSuite)
 		body.AddUint8(m.compressionMethod)
 
-		// Extensions built directly into b (zero-alloc)
+		// Extensions built directly into b (zero-alloc).
+		// RFC 5246, Section 7.4.1.4 forbids an empty extensions vector;
+		// unwind the 2-byte length prefix if no extension was written.
+		var emptyExts bool
 		body.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 			if m.ocspStapling {
 				exts.AddUint16(extensionStatusRequest)
@@ -886,7 +898,13 @@ func (m *serverHelloMsg) marshalTo(b *cryptobyte.Builder) error {
 				exts.AddUint16(0)
 			}
 
+			if extBytes, err := exts.Bytes(); err == nil && len(extBytes) == 2 {
+				emptyExts = true
+			}
 		})
+		if emptyExts {
+			body.Unwrite(2)
+		}
 	})
 
 	return nil
