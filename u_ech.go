@@ -2,15 +2,14 @@ package tls
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"sync"
 
 	"github.com/refraction-networking/utls/cryptobyte"
 	"github.com/refraction-networking/utls/dicttls"
-	"github.com/refraction-networking/utls/internal/hpke"
 )
 
 // Unstable API: This is a work in progress and may change in the future. Using
@@ -65,97 +64,114 @@ type GREASEECHExtension = GREASEEncryptedClientHelloExtension // alias
 func (g *GREASEEncryptedClientHelloExtension) init() error {
 	var initErr error
 	g.initOnce.Do(func() {
+		const x25519EncapKeyLen = 32
+
+		needEncap := len(g.EncapsulatedKey) == 0
+		needPayload := len(g.payload) == 0
+
+		var maxEncodedLen uint16
+		if needPayload {
+			if len(g.CandidatePayloadLens) == 0 {
+				g.CandidatePayloadLens = []uint16{128}
+			}
+			for _, l := range g.CandidatePayloadLens {
+				if l > maxEncodedLen {
+					maxEncodedLen = l
+				}
+			}
+		}
+
+		// Compute the total random bytes needed so config_id, candidate selection,
+		// encapsulated key, and payload are all drawn in a single crypto/rand.Read.
+		var selBytes int
+		if len(g.CandidateConfigIds) == 0 {
+			selBytes += 1
+		} else if len(g.CandidateConfigIds) > 1 {
+			selBytes += 4
+		}
+		if len(g.CandidateCipherSuites) > 1 {
+			selBytes += 4
+		}
+		if needPayload && len(g.CandidatePayloadLens) > 1 {
+			selBytes += 4
+		}
+
+		var encapBytes, maxPayloadBytes int
+		if needEncap {
+			encapBytes = x25519EncapKeyLen
+		}
+		if needPayload {
+			maxPayloadBytes = int(maxEncodedLen) + 16
+		}
+
+		var buf []byte
+		if totalRand := selBytes + encapBytes + maxPayloadBytes; totalRand > 0 {
+			buf = make([]byte, totalRand)
+			if _, err := rand.Read(buf); err != nil {
+				initErr = fmt.Errorf("tls: generating grease ech random bytes: %w", err)
+				return
+			}
+		}
+		off := 0
+
 		// Set the config_id field to a random byte.
 		//
 		// Note: must not reuse this extension unless for HRR. It is required
 		// to generate new random bytes for config_id for each new ClientHello,
 		// but reuse the same config_id for HRR.
-		if len(g.CandidateConfigIds) == 0 {
-			var b [1]byte
-			if _, err := rand.Read(b[:]); err != nil {
-				initErr = fmt.Errorf("error generating random byte for config_id: %w", err)
-				return
-			}
-			g.configId = b[0]
-		} else {
-			// randomly pick one from the list
-			rndIndex, err := rand.Int(rand.Reader, big.NewInt(int64(len(g.CandidateConfigIds))))
-			if err != nil {
-				initErr = fmt.Errorf("error generating random index for config_id: %w", err)
-				return
-			}
-			g.configId = g.CandidateConfigIds[rndIndex.Int64()]
+		switch len(g.CandidateConfigIds) {
+		case 0:
+			g.configId = buf[off]
+			off++
+		case 1:
+			g.configId = g.CandidateConfigIds[0]
+		default:
+			idx := (uint64(binary.LittleEndian.Uint32(buf[off:off+4])) * uint64(len(g.CandidateConfigIds))) >> 32
+			off += 4
+			g.configId = g.CandidateConfigIds[idx]
 		}
 
 		// Set the cipher_suite field to a supported HpkeSymmetricCipherSuite.
 		// The selection SHOULD vary to exercise all supported configurations,
 		// but MAY be held constant for successive connections to the same server
 		// in the same session.
-		if len(g.CandidateCipherSuites) == 0 {
+		switch len(g.CandidateCipherSuites) {
+		case 0:
 			g.cipherSuite = HPKESymmetricCipherSuite{uint16(defaultHpkeKdf), uint16(defaultHpkeAead)}
-		} else {
-			// randomly pick one from the list
-			rndIndex, err := rand.Int(rand.Reader, big.NewInt(int64(len(g.CandidateCipherSuites))))
-			if err != nil {
-				initErr = fmt.Errorf("error generating random index for cipher_suite: %w", err)
-				return
-			}
-			g.cipherSuite = HPKESymmetricCipherSuite{
-				g.CandidateCipherSuites[rndIndex.Int64()].KdfId,
-				g.CandidateCipherSuites[rndIndex.Int64()].AeadId,
-			}
-			// aead = hpke.AEAD(g.cipherSuite.AeadId)
+		case 1:
+			g.cipherSuite = g.CandidateCipherSuites[0]
+		default:
+			idx := (uint64(binary.LittleEndian.Uint32(buf[off:off+4])) * uint64(len(g.CandidateCipherSuites))) >> 32
+			off += 4
+			g.cipherSuite = g.CandidateCipherSuites[idx]
 		}
 
-		if len(g.EncapsulatedKey) == 0 {
-			kem := uint16(defaultHpkeKem)
-
-			echPK, err := hpke.ParseHPKEPublicKey(uint16(kem), dummyX25519PublicKey)
-			if err != nil {
-				initErr = fmt.Errorf("tls: grease ech: failed to parse dummy public key: %w", err)
-				return
+		var payloadLen int
+		if needPayload {
+			var encodedLen uint16
+			if len(g.CandidatePayloadLens) == 1 {
+				encodedLen = g.CandidatePayloadLens[0]
+			} else {
+				idx := (uint64(binary.LittleEndian.Uint32(buf[off:off+4])) * uint64(len(g.CandidatePayloadLens))) >> 32
+				off += 4
+				encodedLen = g.CandidatePayloadLens[idx]
 			}
-			suite := echCipher{
-				KDFID:  defaultHpkeKdf,
-				AEADID: defaultHpkeAead,
-			}
-			g.EncapsulatedKey, _, err = hpke.SetupSender(kem, suite.KDFID, suite.AEADID, echPK, []byte{})
-			if err != nil {
-				initErr = fmt.Errorf("tls: grease ech: failed to setup encapsulated key: %w", err)
-				return
-			}
+			payloadLen = cipherLen(g.cipherSuite.AeadId, int(encodedLen))
 		}
 
-		if len(g.payload) == 0 {
-			if len(g.CandidatePayloadLens) == 0 {
-				g.CandidatePayloadLens = []uint16{128}
-			}
+		// For GREASE ECH with DHKEM_X25519_HKDF_SHA256, enc is 32 uniformly random bytes
+		// (RFC 9849 / draft-ietf-tls-esni Section 6.2).
+		if needEncap {
+			g.EncapsulatedKey = buf[off : off+x25519EncapKeyLen : off+x25519EncapKeyLen]
+			off += x25519EncapKeyLen
+		}
 
-			// randomly pick one from the list
-			rndIndex, err := rand.Int(rand.Reader, big.NewInt(int64(len(g.CandidatePayloadLens))))
-			if err != nil {
-				initErr = fmt.Errorf("error generating random index for payload length: %w", err)
-				return
-			}
-
-			initErr = g.randomizePayload(g.CandidatePayloadLens[rndIndex.Int64()])
+		if needPayload {
+			g.payload = buf[off : off+payloadLen : off+payloadLen]
 		}
 	})
 
 	return initErr
-}
-
-func (g *GREASEEncryptedClientHelloExtension) randomizePayload(encodedHelloInnerLen uint16) error {
-	if len(g.payload) != 0 {
-		return errors.New("tls: grease ech: regenerating payload is forbidden")
-	}
-
-	g.payload = make([]byte, cipherLen(g.cipherSuite.AeadId, int(encodedHelloInnerLen)))
-	_, err := rand.Read(g.payload)
-	if err != nil {
-		return fmt.Errorf("tls: generating grease ech payload: %w", err)
-	}
-	return nil
 }
 
 // writeToUConn implements TLSExtension.
@@ -163,7 +179,7 @@ func (g *GREASEEncryptedClientHelloExtension) randomizePayload(encodedHelloInner
 // For ECH extensions, writeToUConn simply points the ech field in UConn to the extension.
 func (g *GREASEEncryptedClientHelloExtension) writeToUConn(uconn *UConn) error {
 	uconn.ech = g
-	return uconn.MarshalClientHelloNoECH()
+	return nil
 }
 
 // Len implements TLSExtension.
@@ -174,14 +190,15 @@ func (g *GREASEEncryptedClientHelloExtension) Len() int {
 
 // Read implements TLSExtension.
 func (g *GREASEEncryptedClientHelloExtension) Read(b []byte) (int, error) {
-	if len(b) < g.Len() {
+	extLen := g.Len()
+	if len(b) < extLen {
 		return 0, io.ErrShortBuffer
 	}
 
 	b[0] = byte(utlsExtensionECH >> 8)
 	b[1] = byte(utlsExtensionECH & 0xFF)
-	b[2] = byte((g.Len() - 4) >> 8)
-	b[3] = byte((g.Len() - 4) & 0xFF)
+	b[2] = byte((extLen - 4) >> 8)
+	b[3] = byte((extLen - 4) & 0xFF)
 	b[4] = OuterClientHello
 	b[5] = byte(g.cipherSuite.KdfId >> 8)
 	b[6] = byte(g.cipherSuite.KdfId & 0xFF)
@@ -195,7 +212,7 @@ func (g *GREASEEncryptedClientHelloExtension) Read(b []byte) (int, error) {
 	b[12+len(g.EncapsulatedKey)+1] = byte(len(g.payload) & 0xFF)
 	copy(b[12+len(g.EncapsulatedKey)+2:], g.payload)
 
-	return g.Len(), io.EOF
+	return extLen, io.EOF
 }
 
 // MarshalClientHello implements EncryptedClientHelloExtension.

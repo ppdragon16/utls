@@ -102,6 +102,12 @@ func TestMarshalUnmarshal(t *testing.T) {
 					t.original = nil
 				case *certificateRequestMsgTLS13: // [UTLS]
 					t.original = nil // [UTLS]
+				case *certificateMsgTLS13:
+					t.original = nil
+				case *certificateVerifyMsg:
+					t.original = nil
+				case *finishedMsg:
+					t.original = nil
 				}
 
 				if !reflect.DeepEqual(m1, m) {

@@ -48,6 +48,10 @@ func (m *utlsCompressedCertificateMsg) marshalTo(b *cryptobyte.Builder) error {
 	return nil
 }
 
+func (m *utlsCompressedCertificateMsg) originalBytes() []byte {
+	return m.raw
+}
+
 func (m *utlsCompressedCertificateMsg) unmarshal(data []byte) bool {
 	*m = utlsCompressedCertificateMsg{raw: data}
 	s := cryptobyte.String(data)

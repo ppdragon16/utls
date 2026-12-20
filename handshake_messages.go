@@ -62,6 +62,43 @@ func readUint16LengthPrefixed(s *cryptobyte.String, out *[]byte) bool {
 	return s.ReadUint16LengthPrefixed((*cryptobyte.String)(out))
 }
 
+// extSet tracks seen extension IDs during ClientHello/ServerHello unmarshaling.
+// Up to 16 extensions are stored inline on the stack (covering all ServerHellos
+// and virtually all ClientHellos with zero heap allocations), spilling to a map
+// only when more than 16 extensions are present to avoid quadratic worst cases.
+type extSet struct {
+	inline   [16]uint16
+	n        int
+	overflow map[uint16]bool
+}
+
+// add records id and returns false if id was already present.
+func (s *extSet) add(id uint16) bool {
+	if s.overflow != nil {
+		if s.overflow[id] {
+			return false
+		}
+		s.overflow[id] = true
+		return true
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == id {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = id
+		s.n++
+		return true
+	}
+	s.overflow = make(map[uint16]bool, len(s.inline)+8)
+	for _, prev := range s.inline {
+		s.overflow[prev] = true
+	}
+	s.overflow[id] = true
+	return true
+}
+
 // readUint24LengthPrefixed acts like s.ReadUint24LengthPrefixed, but targets a
 // []byte instead of a cryptobyte.String.
 func readUint24LengthPrefixed(s *cryptobyte.String, out *[]byte) bool {
@@ -494,7 +531,7 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
-	seenExts := make(map[uint16]bool)
+	var seenExts extSet
 	for !extensions.Empty() {
 		var extension uint16
 		var extData cryptobyte.String
@@ -503,10 +540,9 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 			return false
 		}
 
-		if seenExts[extension] {
+		if !seenExts.add(extension) {
 			return false
 		}
-		seenExts[extension] = true
 		m.extensions = append(m.extensions, extension)
 
 		switch extension {
@@ -940,7 +976,7 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
-	seenExts := make(map[uint16]bool)
+	var seenExts extSet
 	for !extensions.Empty() {
 		var extension uint16
 		var extData cryptobyte.String
@@ -949,10 +985,9 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
 			return false
 		}
 
-		if seenExts[extension] {
+		if !seenExts.add(extension) {
 			return false
 		}
-		seenExts[extension] = true
 
 		switch extension {
 		case extensionStatusRequest:
@@ -1537,9 +1572,14 @@ func (m *certificateMsg) unmarshal(data []byte) bool {
 }
 
 type certificateMsgTLS13 struct {
+	original     []byte
 	certificate  Certificate
 	ocspStapling bool
 	scts         bool
+}
+
+func (m *certificateMsgTLS13) originalBytes() []byte {
+	return m.original
 }
 
 func (m *certificateMsgTLS13) marshalTo(b *cryptobyte.Builder) error {
@@ -1605,7 +1645,7 @@ func marshalCertificate(b *cryptobyte.Builder, certificate Certificate) {
 }
 
 func (m *certificateMsgTLS13) unmarshal(data []byte) bool {
-	*m = certificateMsgTLS13{}
+	*m = certificateMsgTLS13{original: data}
 	s := cryptobyte.String(data)
 
 	var context cryptobyte.String
@@ -1799,7 +1839,12 @@ func (m *clientKeyExchangeMsg) unmarshal(data []byte) bool {
 }
 
 type finishedMsg struct {
+	original   []byte
 	verifyData []byte
+}
+
+func (m *finishedMsg) originalBytes() []byte {
+	return m.original
 }
 
 func (m *finishedMsg) marshalTo(b *cryptobyte.Builder) error {
@@ -1819,6 +1864,7 @@ func (m *finishedMsg) marshal() ([]byte, error) {
 }
 
 func (m *finishedMsg) unmarshal(data []byte) bool {
+	*m = finishedMsg{original: data}
 	s := cryptobyte.String(data)
 	return s.Skip(1) &&
 		readUint24LengthPrefixed(&s, &m.verifyData) &&
@@ -1943,9 +1989,14 @@ func (m *certificateRequestMsg) unmarshal(data []byte) bool {
 }
 
 type certificateVerifyMsg struct {
+	original              []byte
 	hasSignatureAlgorithm bool // format change introduced in TLS 1.2
 	signatureAlgorithm    SignatureScheme
 	signature             []byte
+}
+
+func (m *certificateVerifyMsg) originalBytes() []byte {
+	return m.original
 }
 
 func (m *certificateVerifyMsg) marshalTo(b *cryptobyte.Builder) error {
@@ -1970,6 +2021,7 @@ func (m *certificateVerifyMsg) marshal() ([]byte, error) {
 }
 
 func (m *certificateVerifyMsg) unmarshal(data []byte) bool {
+	m.original = data
 	s := cryptobyte.String(data)
 
 	if !s.Skip(4) { // message type and uint24 length field
@@ -2066,12 +2118,26 @@ type transcriptHash interface {
 func transcriptMsg(msg handshakeMessage, h transcriptHash) error {
 	if msgWithOrig, ok := msg.(handshakeMessageWithOriginalBytes); ok {
 		if orig := msgWithOrig.originalBytes(); orig != nil {
-			h.Write(msgWithOrig.originalBytes())
+			h.Write(orig)
 			return nil
 		}
 	}
 
-	buf := getBuf(maxHandshake)
+	if m, ok := msg.(*finishedMsg); ok && len(m.verifyData) <= 60 {
+		var stackBuf [64]byte
+		stackBuf[0] = typeFinished
+		stackBuf[3] = byte(len(m.verifyData))
+		copy(stackBuf[4:], m.verifyData)
+		h.Write(stackBuf[:4+len(m.verifyData)])
+		return nil
+	}
+
+	bufSize := 2048
+	switch msg.(type) {
+	case *certificateMsg, *certificateMsgTLS13, *utlsCompressedCertificateMsg:
+		bufSize = maxHandshake
+	}
+	buf := getBuf(bufSize)
 	defer putBuf(buf)
 	b := cryptobyte.NewBuilder(buf[:0])
 	if err := msg.marshalTo(b); err != nil {

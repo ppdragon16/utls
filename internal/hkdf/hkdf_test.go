@@ -98,3 +98,33 @@ func TestTLS13HelpersAndAllocs(t *testing.T) {
 	}
 	_ = longSecret
 }
+
+func TestExpandTLS13TrafficKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hash   crypto.Hash
+		keyLen int
+		secLen int
+	}{
+		{"sha256_aes128", crypto.SHA256, 16, 32},
+		{"sha256_chacha20", crypto.SHA256, 32, 32},
+		{"sha384_aes256", crypto.SHA384, 32, 48},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			secret := bytes.Repeat([]byte{0x5a}, tc.secLen)
+			wantKey := ExpandTLS13Label(tc.hash, secret, "key", nil, tc.keyLen)
+			wantIV := ExpandTLS13Label(tc.hash, secret, "iv", nil, 12)
+
+			gotKey := make([]byte, tc.keyLen)
+			gotIV := make([]byte, 12)
+			ExpandTLS13TrafficKeys(tc.hash, secret, gotKey, gotIV)
+
+			if !bytes.Equal(gotKey, wantKey) {
+				t.Fatalf("key mismatch:\n got %x\nwant %x", gotKey, wantKey)
+			}
+			if !bytes.Equal(gotIV, wantIV) {
+				t.Fatalf("iv mismatch:\n got %x\nwant %x", gotIV, wantIV)
+			}
+		})
+	}
+}

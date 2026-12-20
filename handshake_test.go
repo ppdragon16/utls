@@ -512,7 +512,9 @@ func testUtlsHandshake(t *testing.T, clientConfig, serverConfig *Config, spec *C
 		}
 		if spec != nil {
 			ucli := UClient(c, clientConfig, HelloCustom)
-			if err = ucli.ApplyPreset(spec); err != nil {
+			if err := ucli.ApplyPreset(spec); err != nil {
+				errChan <- fmt.Errorf("client: %v", err)
+				c.Close()
 				return
 			}
 			cli = ucli

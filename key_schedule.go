@@ -26,9 +26,11 @@ func (c *cipherSuiteTLS13) nextTrafficSecret(trafficSecret []byte) []byte {
 
 // trafficKey generates traffic keys according to RFC 8446, Section 7.3.
 func (c *cipherSuiteTLS13) trafficKey(trafficSecret []byte) (key, iv []byte) {
-	key = tls13.ExpandLabel(c.hash, trafficSecret, "key", nil, c.keyLen)
-	iv = tls13.ExpandLabel(c.hash, trafficSecret, "iv", nil, aeadNonceLength)
-	return
+	buf := make([]byte, c.keyLen+aeadNonceLength)
+	key = buf[:c.keyLen:c.keyLen]
+	iv = buf[c.keyLen:]
+	hkdf.ExpandTLS13TrafficKeys(c.hash, trafficSecret, key, iv)
+	return key, iv
 }
 
 // finishedHash generates the Finished verify_data or PskBinderEntry according

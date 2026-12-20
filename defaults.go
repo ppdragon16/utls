@@ -50,7 +50,7 @@ var defaultSupportedSignatureAlgorithms = []SignatureScheme{
 // var tls3des = godebug.New("tls3des")
 // [uTLS section ends]
 
-func defaultCipherSuites() []uint16 {
+var precomputedDefaultCipherSuites = func() []uint16 {
 	suites := slices.Clone(cipherSuitesPreferenceOrder)
 	return slices.DeleteFunc(suites, func(c uint16) bool {
 		return disabledCipherSuites[c] ||
@@ -61,6 +61,10 @@ func defaultCipherSuites() []uint16 {
 			tdesCiphers[c]
 		// [uTLS section ends]
 	})
+}()
+
+func defaultCipherSuites() []uint16 {
+	return precomputedDefaultCipherSuites
 }
 
 // defaultCipherSuitesTLS13 is also the preference order, since there are no

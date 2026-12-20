@@ -1,0 +1,332 @@
+package tls
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"unsafe"
+
+	"github.com/refraction-networking/utls/dicttls"
+)
+
+func TestGREASEECHInitAndWriteToUConn(t *testing.T) {
+	// 1. Default (empty candidates): 32-byte enc, 128+16=144-byte payload.
+	g := &GREASEEncryptedClientHelloExtension{}
+	buf := make([]byte, g.Len())
+	n, err := g.Read(buf)
+	if err != nil && err != io.EOF {
+		t.Fatalf("Read: %v", err)
+	}
+	if n != len(buf) {
+		t.Fatalf("Read len = %d, want %d", n, len(buf))
+	}
+	if gotID := binary.BigEndian.Uint16(buf[0:2]); gotID != utlsExtensionECH {
+		t.Fatalf("ext ID = 0x%04x, want 0x%04x", gotID, utlsExtensionECH)
+	}
+	if buf[4] != OuterClientHello {
+		t.Fatalf("chType = %d, want %d", buf[4], OuterClientHello)
+	}
+	if len(g.EncapsulatedKey) != 32 {
+		t.Fatalf("EncapsulatedKey len = %d, want 32", len(g.EncapsulatedKey))
+	}
+	if len(g.payload) != 144 {
+		t.Fatalf("payload len = %d, want 144", len(g.payload))
+	}
+
+	// 2. Multi-candidate selection covers candidate sets without big.Int.
+	seenCfg := make(map[uint8]bool)
+	seenAead := make(map[uint16]bool)
+	seenLens := make(map[int]bool)
+	for range 64 {
+		mc := &GREASEEncryptedClientHelloExtension{
+			CandidateConfigIds: []uint8{1, 2, 3},
+			CandidateCipherSuites: []HPKESymmetricCipherSuite{
+				{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM},
+				{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_256_GCM},
+			},
+			CandidatePayloadLens: []uint16{128, 160, 192, 224},
+		}
+		if err := mc.init(); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		seenCfg[mc.configId] = true
+		seenAead[mc.cipherSuite.AeadId] = true
+		seenLens[len(mc.payload)] = true
+		if len(mc.EncapsulatedKey) != 32 {
+			t.Fatalf("EncapsulatedKey len = %d, want 32", len(mc.EncapsulatedKey))
+		}
+	}
+	if len(seenCfg) < 2 || len(seenAead) < 2 || len(seenLens) < 2 {
+		t.Fatalf("expected variation across candidates, got cfg=%v aead=%v lens=%v", seenCfg, seenAead, seenLens)
+	}
+
+	// 3. Verify ApplyConfig with HelloChrome_Auto (which includes BoringGREASEECH)
+	// does NOT call MarshalClientHelloNoECH (0 GetBuffer calls during ApplyConfig).
+	var mu sync.Mutex
+	var getCalls int
+	origGet, origPut := GetBuffer, PutBuffer
+	t.Cleanup(func() { SetBufferPool(origGet, origPut) })
+	SetBufferPool(
+		func(size int) []byte {
+			mu.Lock()
+			getCalls++
+			mu.Unlock()
+			return make([]byte, size)
+		},
+		func([]byte) {},
+	)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	uc := UClient(c1, &Config{ServerName: "example.com"}, HelloChrome_Auto)
+	if err := uc.applyPresetByID(HelloChrome_Auto); err != nil {
+		t.Fatalf("applyPresetByID: %v", err)
+	}
+	mu.Lock()
+	getCalls = 0
+	mu.Unlock()
+	if err := uc.ApplyConfig(); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	mu.Lock()
+	gotCalls := getCalls
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("ApplyConfig made %d GetBuffer calls, want 0 (writeToUConn must not marshal ClientHello)", gotCalls)
+	}
+}
+
+func TestTranscriptMsgOriginalBytesAndRightSizedBuf(t *testing.T) {
+	var mu sync.Mutex
+	var getCalls, maxRequested int
+	origGet, origPut := GetBuffer, PutBuffer
+	t.Cleanup(func() { SetBufferPool(origGet, origPut) })
+	SetBufferPool(
+		func(size int) []byte {
+			mu.Lock()
+			getCalls++
+			if size > maxRequested {
+				maxRequested = size
+			}
+			mu.Unlock()
+			return make([]byte, size)
+		},
+		func([]byte) {},
+	)
+
+	// Unmarshaled messages must hit originalBytes() with 0 GetBuffer calls.
+	msgs := []handshakeMessage{
+		&certificateMsgTLS13{certificate: Certificate{Certificate: [][]byte{{0x30, 0x82, 0x01, 0x00}}}},
+		&certificateVerifyMsg{hasSignatureAlgorithm: true, signatureAlgorithm: PSSWithSHA256, signature: bytes.Repeat([]byte{0xaa}, 64)},
+		&finishedMsg{verifyData: bytes.Repeat([]byte{0xbb}, 32)},
+		&utlsCompressedCertificateMsg{algorithm: uint16(CertCompressionBrotli), uncompressedLength: 10, compressedCertificateMessage: []byte{1, 2, 3}},
+	}
+	for _, src := range msgs {
+		raw, err := src.marshal()
+		if err != nil {
+			t.Fatalf("marshal %T: %v", src, err)
+		}
+		var dst handshakeMessage
+		switch src.(type) {
+		case *certificateMsgTLS13:
+			dst = new(certificateMsgTLS13)
+		case *certificateVerifyMsg:
+			dst = &certificateVerifyMsg{hasSignatureAlgorithm: true}
+		case *finishedMsg:
+			dst = new(finishedMsg)
+		case *utlsCompressedCertificateMsg:
+			dst = new(utlsCompressedCertificateMsg)
+		}
+		if !dst.unmarshal(raw) {
+			t.Fatalf("unmarshal %T failed", dst)
+		}
+
+		mu.Lock()
+		getCalls = 0
+		mu.Unlock()
+
+		h1 := sha256.New()
+		if err := transcriptMsg(dst, h1); err != nil {
+			t.Fatalf("transcriptMsg(%T): %v", dst, err)
+		}
+		mu.Lock()
+		got := getCalls
+		mu.Unlock()
+		if got != 0 {
+			t.Fatalf("transcriptMsg(%T) made %d GetBuffer calls, want 0 (originalBytes)", dst, got)
+		}
+
+		h2 := sha256.New()
+		h2.Write(raw)
+		if !bytes.Equal(h1.Sum(nil), h2.Sum(nil)) {
+			t.Fatalf("transcriptMsg(%T) hash mismatch", dst)
+		}
+	}
+
+	// Fallback path (synthetic, non-unmarshaled) must not request 64 KiB for small messages.
+	mu.Lock()
+	getCalls, maxRequested = 0, 0
+	mu.Unlock()
+	if err := transcriptMsg(&finishedMsg{verifyData: make([]byte, 32)}, sha256.New()); err != nil {
+		t.Fatalf("transcriptMsg(synthetic finished): %v", err)
+	}
+	if getCalls != 0 {
+		t.Fatalf("synthetic finishedMsg made %d GetBuffer calls, want 0 (stack buffer)", getCalls)
+	}
+
+	mu.Lock()
+	getCalls, maxRequested = 0, 0
+	mu.Unlock()
+	if err := transcriptMsg(&certificateVerifyMsg{hasSignatureAlgorithm: true, signatureAlgorithm: PSSWithSHA256, signature: make([]byte, 64)}, sha256.New()); err != nil {
+		t.Fatalf("transcriptMsg(synthetic certVerify): %v", err)
+	}
+	if maxRequested > 2048 {
+		t.Fatalf("synthetic certificateVerifyMsg requested %d bytes, want <= 2048", maxRequested)
+	}
+}
+
+func TestExtSetInlineAndOverflow(t *testing.T) {
+	var s extSet
+	// Add 16 unique extensions inline.
+	for i := uint16(1); i <= 16; i++ {
+		if !s.add(i) {
+			t.Fatalf("add(%d) = false, want true", i)
+		}
+	}
+	if s.overflow != nil {
+		t.Fatal("extSet spilled to map at 16 extensions")
+	}
+	// Duplicate detection while still inline.
+	if s.add(1) || s.add(16) {
+		t.Fatal("duplicate detected as new while inline")
+	}
+	// 17th spills to map.
+	if !s.add(17) {
+		t.Fatal("add(17) = false, want true")
+	}
+	if s.overflow == nil {
+		t.Fatal("extSet did not spill to map at 17 extensions")
+	}
+	// Duplicates of both previously-inline and newly-added IDs must fail.
+	if s.add(1) || s.add(16) || s.add(17) {
+		t.Fatal("duplicate detected as new after spill")
+	}
+	if !s.add(18) {
+		t.Fatal("add(18) = false, want true")
+	}
+}
+
+func TestRealECHReusesECHCtxAndFastExtensionsList(t *testing.T) {
+	echConfigList, err := hex.DecodeString("0041fe0d003d0100200020204bed0a11fc0dde595a9b78d966b0011128eb83f65d3c91c1cc5ac786cd246f000400010001ff0e6578616d706c652e676f6c616e670000")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	uc := UClient(c1, &Config{
+		ServerName:                     "secret.example.com",
+		MinVersion:                     VersionTLS13,
+		EncryptedClientHelloConfigList: echConfigList,
+	}, HelloChrome_Auto)
+
+	if err := uc.applyPresetByID(HelloChrome_Auto); err != nil {
+		t.Fatalf("applyPresetByID: %v", err)
+	}
+	if uc.echCtx == nil {
+		t.Fatal("ApplyPreset did not initialize echCtx")
+	}
+	encapBefore := append([]byte(nil), uc.echCtx.encapsulatedKey...)
+	echCtxBefore := uc.echCtx
+
+	if err := uc.ApplyConfig(); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	if err := uc.MarshalClientHello(); err != nil {
+		t.Fatalf("MarshalClientHello: %v", err)
+	}
+	if uc.echCtx != echCtxBefore || !bytes.Equal(uc.echCtx.encapsulatedKey, encapBefore) {
+		t.Fatal("MarshalClientHello recreated echCtx instead of reusing ApplyPreset's echCtx")
+	}
+
+	// Verify extensionsList() matches ext.Read wire IDs and makes 0 GetBuffer calls for built-in extensions.
+	var mu sync.Mutex
+	var getCalls int
+	origGet, origPut := GetBuffer, PutBuffer
+	t.Cleanup(func() { SetBufferPool(origGet, origPut) })
+	SetBufferPool(
+		func(size int) []byte {
+			mu.Lock()
+			getCalls++
+			mu.Unlock()
+			return make([]byte, size)
+		},
+		func([]byte) {},
+	)
+
+	fastIDs := uc.extensionsList()
+	mu.Lock()
+	gotCalls := getCalls
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("extensionsList made %d GetBuffer calls for built-in extensions, want 0", gotCalls)
+	}
+
+	// Compare against reading wire IDs from each extension directly.
+	buf := make([]byte, 4096)
+	for i, ext := range uc.Extensions {
+		l := ext.Len()
+		var want uint16
+		if l >= 2 {
+			clear(buf[:l])
+			_, _ = ext.Read(buf[:l])
+			want = binary.BigEndian.Uint16(buf[:2])
+		}
+		if fastIDs[i] != want {
+			t.Fatalf("extension[%d] (%T): fast ID=0x%04x, want 0x%04x", i, ext, fastIDs[i], want)
+		}
+	}
+}
+
+func TestPooledTranscriptNotRetainedAfterTLS13Handshake(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srv := Server(c1, testConfig.Clone())
+	cli := UClient(c2, &Config{ServerName: "example.com", InsecureSkipVerify: true}, HelloChrome_Auto)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Handshake()
+	}()
+	if err := cli.Handshake(); err != nil {
+		t.Fatalf("cli.Handshake: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("srv.Handshake: %v", err)
+	}
+	if cli.HandshakeState.State13.Transcript != nil {
+		t.Fatal("cli.HandshakeState.State13.Transcript retained a pooled hash.Hash after handshake")
+	}
+}
+
+func TestCacheLinePaddingLayout(t *testing.T) {
+	if sz := unsafe.Sizeof(certCacheShard{}); sz < 64 {
+		t.Fatalf("sizeof(certCacheShard) = %d, want >= 64", sz)
+	}
+	var c Conn
+	readOff := unsafe.Offsetof(c.closed)
+	writeOff := unsafe.Offsetof(c.out)
+	if writeOff <= readOff || writeOff-readOff < 64 {
+		t.Fatalf("Conn read/write fields not separated by cache line: closed@%d out@%d", readOff, writeOff)
+	}
+}

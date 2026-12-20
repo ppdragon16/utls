@@ -465,10 +465,10 @@ func (c *UConn) Write(b []byte) (int, error) {
 			return 0, net.ErrClosed
 		}
 		if c.activeCall.CompareAndSwap(x, x+2) {
-			defer c.activeCall.Add(-2)
 			break
 		}
 	}
+	defer c.activeCall.Add(-2)
 
 	if err := c.Handshake(); err != nil {
 		return 0, err
@@ -523,28 +523,110 @@ func (uconn *UConn) ApplyConfig() error {
 	return nil
 }
 
+// extensionWireID returns the TLS extension ID for built-in TLSExtension
+// implementations without serializing the full extension payload. It returns
+// ok=false for unknown/external TLSExtension types so the caller can fall back
+// to ext.Read.
+func extensionWireID(ext TLSExtension) (uint16, bool) {
+	switch e := ext.(type) {
+	case *SNIExtension:
+		return extensionServerName, true
+	case *StatusRequestExtension:
+		return extensionStatusRequest, true
+	case *SupportedCurvesExtension:
+		return extensionSupportedCurves, true
+	case *SupportedPointsExtension:
+		return extensionSupportedPoints, true
+	case *SignatureAlgorithmsExtension:
+		return extensionSignatureAlgorithms, true
+	case *StatusRequestV2Extension:
+		return extensionStatusRequestV2, true
+	case *SignatureAlgorithmsCertExtension:
+		return extensionSignatureAlgorithmsCert, true
+	case *ALPNExtension:
+		return extensionALPN, true
+	case *ApplicationSettingsExtension:
+		return utlsExtensionApplicationSettings, true
+	case *ApplicationSettingsExtensionNew:
+		return utlsExtensionApplicationSettingsNew, true
+	case *SCTExtension:
+		return extensionSCT, true
+	case *GenericExtension:
+		return e.Id, true
+	case *ExtendedMasterSecretExtension:
+		return extensionExtendedMasterSecret, true
+	case *UtlsGREASEExtension:
+		return e.Value, true
+	case *UtlsPaddingExtension:
+		return utlsExtensionPadding, true
+	case *UtlsCompressCertExtension:
+		return utlsExtensionCompressCertificate, true
+	case *KeyShareExtension:
+		return extensionKeyShare, true
+	case *QUICTransportParametersExtension:
+		return extensionQUICTransportParameters, true
+	case *PSKKeyExchangeModesExtension:
+		return extensionPSKModes, true
+	case *SupportedVersionsExtension:
+		return extensionSupportedVersions, true
+	case *CookieExtension:
+		return extensionCookie, true
+	case *NPNExtension:
+		return extensionNextProtoNeg, true
+	case *RenegotiationInfoExtension:
+		return extensionRenegotiationInfo, true
+	case *FakeChannelIDExtension:
+		if e.OldExtensionID {
+			return fakeOldExtensionChannelID, true
+		}
+		return fakeExtensionChannelID, true
+	case *FakeRecordSizeLimitExtension:
+		return fakeRecordSizeLimit, true
+	case *FakeTokenBindingExtension:
+		return fakeExtensionTokenBinding, true
+	case *FakeDelegatedCredentialsExtension:
+		return fakeExtensionDelegatedCredentials, true
+	case *SessionTicketExtension:
+		return extensionSessionTicket, true
+	case *UtlsPreSharedKeyExtension, *FakePreSharedKeyExtension:
+		return extensionPreSharedKey, true
+	case *GREASEEncryptedClientHelloExtension:
+		return utlsExtensionECH, true
+	default:
+		return 0, false
+	}
+}
+
 func (uconn *UConn) extensionsList() []uint16 {
 	outerExts := make([]uint16, 0, len(uconn.Extensions))
 	if len(uconn.Extensions) == 0 {
 		return outerExts
 	}
-	bufSize := 2000
-	for _, ext := range uconn.Extensions {
-		if l := ext.Len(); l > bufSize {
-			bufSize = l
+	var buf []byte
+	defer func() {
+		if buf != nil {
+			putBuf(buf)
 		}
-	}
-	buf := getBuf(bufSize)
-	defer putBuf(buf)
+	}()
 	for _, ext := range uconn.Extensions {
 		extLen := ext.Len()
-		var extension uint16
-		if extLen >= 2 {
-			clear(buf[:extLen])
-			ext.Read(buf[:extLen])
-			extension = binary.BigEndian.Uint16(buf[:2])
+		if extLen < 2 {
+			outerExts = append(outerExts, 0)
+			continue
 		}
-		outerExts = append(outerExts, extension)
+		if id, ok := extensionWireID(ext); ok {
+			outerExts = append(outerExts, id)
+			continue
+		}
+		if len(buf) < extLen {
+			if buf != nil {
+				putBuf(buf)
+			}
+			buf = getBuf(max(extLen, 2000))
+		}
+		clear(buf[:extLen])
+		ext.Read(buf[:extLen])
+		outerExts = append(outerExts, binary.BigEndian.Uint16(buf[:2]))
 	}
 	return outerExts
 }
@@ -615,7 +697,20 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 
 func (uconn *UConn) MarshalClientHello() error {
 	if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
-		inner, _, ech, err := uconn.makeClientHello()
+		// Reuse uconn.echCtx initialized by ApplyPreset when it has not yet
+		// sealed a ClientHello (HPKE Sender seqNum is stateful). Otherwise
+		// build a fresh ECH context without invoking makeClientHello's wasted
+		// ML-KEM-768/ECDHE key generation.
+		ech := uconn.echCtx
+		if ech == nil || ech.innerHello != nil {
+			var err error
+			ech, err = uconn.makeECHClientContext()
+			if err != nil {
+				return err
+			}
+		}
+
+		inner, err := uconn.makeECHInnerClientHello()
 		if err != nil {
 			return err
 		}
@@ -628,7 +723,9 @@ func (uconn *UConn) MarshalClientHello() error {
 
 		ech.innerHello = inner
 
-		uconn.computeAndUpdateOuterECHExtension(inner, ech, true)
+		if err := uconn.computeAndUpdateOuterECHExtension(inner, ech, true); err != nil {
+			return err
+		}
 
 		uconn.echCtx = ech
 		return nil

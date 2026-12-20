@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/refraction-networking/utls/cryptobyte"
+	"golang.org/x/sys/cpu"
 )
 
 // A Conn represents a secured connection.
@@ -103,19 +104,12 @@ type Conn struct {
 
 	utls utlsConnExtraFields // [UTLS] used for extensive things such as ALPS, PSK, etc
 
-	// input/output
-	in, out   halfConn
+	// Read-side state (protected by in.Mutex unless noted).
+	in        halfConn
 	rawInput  BytesBuffer                                  // raw input, starting with a record header
 	rawInputN interface{ ReadFromN(io.Reader, int) error } // rawInput if it supports zero-copy reads
 	input     bytes.Reader                                 // application data waiting to be read, from rawInput.Next
 	hand      BytesBuffer                                  // handshake data waiting to be read
-	buffering bool                                         // whether records are buffered in sendBuf
-	sendBuf   []byte                                       // a buffer of records waiting to be sent
-
-	// bytesSent counts the bytes of application data sent.
-	// packetsSent counts packets.
-	bytesSent   int64
-	packetsSent int64
 
 	// retryCount counts the number of consecutive non-advancing records
 	// received by Conn.readRecord. That is, records that neither advance the
@@ -125,6 +119,25 @@ type Conn struct {
 	// buffersRecycled guards one-shot recycling of rawInput/hand on Close
 	// and reader-handoff. Protected by in.Mutex.
 	buffersRecycled bool
+
+	// closed is set once by Close() immediately after setting bit 0 of
+	// activeCall. unlockRead() checks closed instead of activeCall so
+	// steady-state Read never bounces activeCall's write-side cache line.
+	closed atomic.Bool
+
+	// Separate read-side hot fields from write-side hot fields so concurrent
+	// full-duplex Read and Write goroutines do not false-share cache lines.
+	_ cpu.CacheLinePad
+
+	// Write-side state (protected by out.Mutex unless noted).
+	out       halfConn
+	buffering bool   // whether records are buffered in sendBuf
+	sendBuf   []byte // a buffer of records waiting to be sent
+
+	// bytesSent counts the bytes of application data sent.
+	// packetsSent counts packets.
+	bytesSent   int64
+	packetsSent int64
 
 	// activeCall indicates whether Close has been call in the low bit.
 	// the rest of the bits are the number of goroutines in Conn.Write.
@@ -398,13 +411,53 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 	paddingGood := byte(255)
 	paddingLen := 0
 
-	explicitNonceLen := hc.explicitNonceLen()
-
 	if hc.cipher != nil {
 		switch c := hc.cipher.(type) {
+		case *xorNonceAEAD:
+			// TLS 1.3 (all AEADs) and TLS 1.2 ChaCha20-Poly1305: explicitNonceLen == 0.
+			var additionalData []byte
+			if hc.version == VersionTLS13 {
+				additionalData = record[:recordHeaderLen]
+			} else {
+				additionalData = append(hc.scratchBuf[:0], hc.seq[:]...)
+				additionalData = append(additionalData, record[:3]...)
+				n := len(payload) - c.Overhead()
+				additionalData = append(additionalData, byte(n>>8), byte(n))
+			}
+
+			var err error
+			plaintext, err = c.Open(payload[:0], hc.seq[:], payload, additionalData)
+			if err != nil {
+				return nil, 0, alertBadRecordMAC
+			}
+		case *prefixNonceAEAD:
+			// TLS 1.2 AES-GCM: explicitNonceLen == 8.
+			const explicitNonceLen = aeadNonceLength - noncePrefixLength
+			if len(payload) < explicitNonceLen {
+				return nil, 0, alertBadRecordMAC
+			}
+			nonce := payload[:explicitNonceLen]
+			payload = payload[explicitNonceLen:]
+
+			var additionalData []byte
+			if hc.version == VersionTLS13 {
+				additionalData = record[:recordHeaderLen]
+			} else {
+				additionalData = append(hc.scratchBuf[:0], hc.seq[:]...)
+				additionalData = append(additionalData, record[:3]...)
+				n := len(payload) - c.Overhead()
+				additionalData = append(additionalData, byte(n>>8), byte(n))
+			}
+
+			var err error
+			plaintext, err = c.Open(payload[:0], nonce, payload, additionalData)
+			if err != nil {
+				return nil, 0, alertBadRecordMAC
+			}
 		case cipher.Stream:
 			c.XORKeyStream(payload, payload)
 		case aead:
+			explicitNonceLen := c.explicitNonceLen()
 			if len(payload) < explicitNonceLen {
 				return nil, 0, alertBadRecordMAC
 			}
@@ -431,6 +484,10 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 			}
 		case cbcMode:
 			blockSize := c.BlockSize()
+			var explicitNonceLen int
+			if hc.version >= VersionTLS11 {
+				explicitNonceLen = blockSize
+			}
 			minPayload := explicitNonceLen + roundUp(hc.mac.Size()+1, blockSize)
 			if len(payload)%blockSize != 0 || len(payload) < minPayload {
 				return nil, 0, alertBadRecordMAC
@@ -529,35 +586,70 @@ func (hc *halfConn) encrypt(record, payload []byte, rand io.Reader) ([]byte, err
 		return append(record, payload...), nil
 	}
 
-	var explicitNonce []byte
-	if explicitNonceLen := hc.explicitNonceLen(); explicitNonceLen > 0 {
-		record, explicitNonce = sliceForAppend(record, explicitNonceLen)
-		if _, isCBC := hc.cipher.(cbcMode); !isCBC && explicitNonceLen < 16 {
-			// The AES-GCM construction in TLS has an explicit nonce so that the
-			// nonce can be random. However, the nonce is only 8 bytes which is
-			// too small for a secure, random nonce. Therefore we use the
-			// sequence number as the nonce. The 3DES-CBC construction also has
-			// an 8 bytes nonce but its nonces must be unpredictable (see RFC
-			// 5246, Appendix F.3), forcing us to use randomness. That's not
-			// 3DES' biggest problem anyway because the birthday bound on block
-			// collision is reached first due to its similarly small block size
-			// (see the Sweet32 attack).
-			copy(explicitNonce, hc.seq[:])
-		} else {
-			if _, err := io.ReadFull(rand, explicitNonce); err != nil {
-				return nil, err
-			}
-		}
-	}
-
 	var dst []byte
 	switch c := hc.cipher.(type) {
+	case *xorNonceAEAD:
+		// TLS 1.3 (all AEADs) and TLS 1.2 ChaCha20-Poly1305: explicitNonceLen == 0.
+		if hc.version == VersionTLS13 {
+			record = append(record, payload...)
+
+			// Encrypt the actual ContentType and replace the plaintext one.
+			record = append(record, record[0])
+			record[0] = byte(recordTypeApplicationData)
+
+			n := len(payload) + 1 + c.Overhead()
+			record[3] = byte(n >> 8)
+			record[4] = byte(n)
+
+			record = c.Seal(record[:recordHeaderLen],
+				hc.seq[:], record[recordHeaderLen:], record[:recordHeaderLen])
+		} else {
+			additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
+			additionalData = append(additionalData, record[:recordHeaderLen]...)
+			record = c.Seal(record, hc.seq[:], payload, additionalData)
+		}
+	case *prefixNonceAEAD:
+		// TLS 1.2 AES-GCM: explicitNonceLen == 8; reuse seq as explicit nonce.
+		const explicitNonceLen = aeadNonceLength - noncePrefixLength
+		var explicitNonce []byte
+		record, explicitNonce = sliceForAppend(record, explicitNonceLen)
+		copy(explicitNonce, hc.seq[:])
+
+		if hc.version == VersionTLS13 {
+			record = append(record, payload...)
+
+			// Encrypt the actual ContentType and replace the plaintext one.
+			record = append(record, record[0])
+			record[0] = byte(recordTypeApplicationData)
+
+			n := len(payload) + 1 + c.Overhead()
+			record[3] = byte(n >> 8)
+			record[4] = byte(n)
+
+			record = c.Seal(record[:recordHeaderLen],
+				explicitNonce, record[recordHeaderLen:], record[:recordHeaderLen])
+		} else {
+			additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
+			additionalData = append(additionalData, record[:recordHeaderLen]...)
+			record = c.Seal(record, explicitNonce, payload, additionalData)
+		}
 	case cipher.Stream:
 		mac := tls10MAC(hc.mac, hc.scratchBuf[:0], hc.seq[:], record[:recordHeaderLen], payload, nil)
 		record, dst = sliceForAppend(record, len(payload)+len(mac))
 		c.XORKeyStream(dst[:len(payload)], payload)
 		c.XORKeyStream(dst[len(payload):], mac)
 	case aead:
+		var explicitNonce []byte
+		if explicitNonceLen := c.explicitNonceLen(); explicitNonceLen > 0 {
+			record, explicitNonce = sliceForAppend(record, explicitNonceLen)
+			if explicitNonceLen < 16 {
+				copy(explicitNonce, hc.seq[:])
+			} else {
+				if _, err := io.ReadFull(rand, explicitNonce); err != nil {
+					return nil, err
+				}
+			}
+		}
 		nonce := explicitNonce
 		if len(nonce) == 0 {
 			nonce = hc.seq[:]
@@ -582,8 +674,15 @@ func (hc *halfConn) encrypt(record, payload []byte, rand io.Reader) ([]byte, err
 			record = c.Seal(record, nonce, payload, additionalData)
 		}
 	case cbcMode:
-		mac := tls10MAC(hc.mac, hc.scratchBuf[:0], hc.seq[:], record[:recordHeaderLen], payload, nil)
 		blockSize := c.BlockSize()
+		var explicitNonce []byte
+		if hc.version >= VersionTLS11 {
+			record, explicitNonce = sliceForAppend(record, blockSize)
+			if _, err := io.ReadFull(rand, explicitNonce); err != nil {
+				return nil, err
+			}
+		}
+		mac := tls10MAC(hc.mac, hc.scratchBuf[:0], hc.seq[:], record[:recordHeaderLen], payload, nil)
 		plaintextLen := len(payload) + len(mac)
 		paddingLen := blockSize - plaintextLen%blockSize
 		record, dst = sliceForAppend(record, plaintextLen+paddingLen)
@@ -746,7 +845,9 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 
 	if typ != recordTypeAlert && typ != recordTypeChangeCipherSpec && len(data) > 0 {
 		// This is a state-advancing message: reset the retry count.
-		c.retryCount = 0
+		if c.retryCount != 0 {
+			c.retryCount = 0
+		}
 	}
 
 	// Handshake messages MUST NOT be interleaved with other record types in TLS 1.3.
@@ -842,7 +943,9 @@ func (c *Conn) retryReadRecord(expectChangeCipherSpec bool) error {
 // readFromUntil reads from r into c.rawInput until c.rawInput contains
 // at least n bytes or else returns an error.
 func (c *Conn) readFromUntil(r io.Reader, n int) error {
-	c.buffersRecycled = false
+	if c.buffersRecycled {
+		c.buffersRecycled = false
+	}
 	// Fast path: read directly into rawInput's backing array, no temp buffer.
 	if c.rawInputN != nil {
 		if err := c.rawInputN.ReadFromN(r, n); err != nil {
@@ -1552,15 +1655,15 @@ func (c *Conn) tryRecycleReadBuffers() {
 }
 
 // unlockRead releases c.in, recycling rawInput/hand immediately if Close ran
-// while c.in was held. The post-unlock activeCall re-check closes the
-// preemption window where Close set activeCall bit 0 and failed TryLock
-// between the first check and c.in.Unlock().
+// while c.in was held. The post-unlock closed re-check closes the preemption
+// window where Close stored closed=true and failed TryLock between the first
+// check and c.in.Unlock().
 func (c *Conn) unlockRead() {
-	if c.activeCall.Load()&1 != 0 {
+	if c.closed.Load() {
 		c.recycleReadBuffersLocked()
 	}
 	c.in.Unlock()
-	if c.activeCall.Load()&1 != 0 {
+	if c.closed.Load() {
 		c.tryRecycleReadBuffers()
 	}
 }
@@ -1578,13 +1681,17 @@ func (c *Conn) Close() error {
 			break
 		}
 	}
+	// Publish closure on the read-side cache line before c.conn.Close() and
+	// tryRecycleReadBuffers() so unlockRead() observes it without touching
+	// activeCall.
+	c.closed.Store(true)
 
 	// Recycle rawInput/hand without sleeping or spawning polling goroutines:
 	// try one non-blocking c.in.TryLock() after c.conn.Close(). If a Read or
 	// Handshake currently holds c.in, its deferred unlockRead() observes
-	// activeCall bit 0 (set above) and recycles the buffers immediately as
-	// soon as c.conn.Close() wakes it. Registered after the activeCall CAS so
-	// only the winning Close call participates.
+	// c.closed (set above) and recycles the buffers immediately as soon as
+	// c.conn.Close() wakes it. Registered after the activeCall CAS so only
+	// the winning Close call participates.
 	defer c.tryRecycleReadBuffers()
 
 	if c.conn == nil {

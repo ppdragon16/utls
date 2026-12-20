@@ -71,7 +71,9 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 	hs.transcript = PooledHashNew(hs.suite.hash)
 	defer func() {
 		if hs.transcript != nil {
-			PooledHashPut(hs.transcript)
+			t := hs.transcript
+			hs.transcript = nil
+			PooledHashPut(t)
 		}
 	}()
 
@@ -83,7 +85,9 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 		hs.echContext.innerTranscript = PooledHashNew(hs.suite.hash)
 		defer func() {
 			if hs.echContext != nil && hs.echContext.innerTranscript != nil {
-				PooledHashPut(hs.echContext.innerTranscript)
+				t := hs.echContext.innerTranscript
+				hs.echContext.innerTranscript = nil
+				PooledHashPut(t)
 			}
 		}()
 		// [uTLS SECTION BEGIN]

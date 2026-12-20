@@ -218,6 +218,111 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerParameters(encryptedExtension
 	return nil
 }
 
+func (c *Conn) makeECHClientContext() (*echClientContext, error) {
+	if c.config.MinVersion != 0 && c.config.MinVersion < VersionTLS13 {
+		return nil, errors.New("tls: MinVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
+	}
+	if c.config.MaxVersion != 0 && c.config.MaxVersion <= VersionTLS12 {
+		return nil, errors.New("tls: MaxVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
+	}
+	echConfigs, err := parseECHConfigList(c.config.EncryptedClientHelloConfigList)
+	if err != nil {
+		return nil, err
+	}
+	echConfig := pickECHConfig(echConfigs)
+	if echConfig == nil {
+		return nil, errors.New("tls: EncryptedClientHelloConfigList contains no valid configs")
+	}
+	ech := &echClientContext{config: echConfig}
+	echPK, err := hpke.ParseHPKEPublicKey(ech.config.KemID, ech.config.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	suite, err := pickECHCipherSuite(ech.config.SymmetricCipherSuite)
+	if err != nil {
+		return nil, err
+	}
+	ech.kdfID, ech.aeadID = suite.KDFID, suite.AEADID
+	info := append([]byte("tls ech\x00"), ech.config.raw...)
+	ech.encapsulatedKey, ech.hpkeContext, err = hpke.SetupSender(ech.config.KemID, suite.KDFID, suite.AEADID, echPK, info)
+	if err != nil {
+		return nil, err
+	}
+	return ech, nil
+}
+
+// makeECHInnerClientHello constructs a ClientHelloInner skeleton for UConn's
+// real-ECH MarshalClientHello path without performing the wasted ML-KEM/ECDHE
+// key generation or duplicate HPKE SetupSender of Conn.makeClientHello.
+func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
+	config := c.config
+
+	if len(config.ServerName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
+		return nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
+	}
+
+	nextProtosLength := 0
+	for _, proto := range config.NextProtos {
+		if l := len(proto); l == 0 || l > 255 {
+			return nil, errors.New("tls: invalid NextProtos value")
+		} else {
+			nextProtosLength += 1 + l
+		}
+	}
+	if nextProtosLength > 0xffff {
+		return nil, errors.New("tls: NextProtos values too large")
+	}
+
+	supportedVersions := config.supportedVersions(roleClient)
+	if len(supportedVersions) == 0 {
+		return nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
+	}
+	maxVersion := config.maxSupportedVersion(roleClient)
+
+	hello := &clientHelloMsg{
+		vers:                 min(maxVersion, VersionTLS12),
+		compressionMethods:   []uint8{compressionNone},
+		random:               make([]byte, 32),
+		ocspStapling:         true,
+		scts:                 true,
+		serverName:           hostnameInSNI(config.ServerName),
+		alpnProtocols:        config.NextProtos,
+		supportedVersions:    supportedVersions,
+		encryptedClientHello: []byte{1}, // indicate inner hello
+	}
+
+	if c.handshakes > 0 {
+		hello.secureRenegotiation = c.clientFinished[:]
+	}
+
+	if _, err := io.ReadFull(config.rand(), hello.random); err != nil {
+		return nil, errors.New("tls: short read from Rand: " + err.Error())
+	}
+
+	if hello.supportedVersions[0] == VersionTLS13 {
+		if fips140tls.Required() {
+			hello.cipherSuites = append([]uint16(nil), defaultCipherSuitesTLS13FIPS...)
+		} else if hasAESGCMHardwareSupport {
+			hello.cipherSuites = append([]uint16(nil), defaultCipherSuitesTLS13...)
+		} else {
+			hello.cipherSuites = append([]uint16(nil), defaultCipherSuitesTLS13NoAES...)
+		}
+	}
+
+	if c.quic != nil {
+		p, err := c.quicGetTransportParameters()
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			p = []byte{}
+		}
+		hello.quicTransportParameters = p
+	}
+
+	return hello, nil
+}
+
 func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, error) {
 	config := c.config
 
@@ -245,15 +350,18 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
 	}
 	maxVersion := config.maxSupportedVersion(roleClient)
 
+	// Note: random, sessionId, cipherSuites, and supportedCurves are populated
+	// directly by ApplyPreset/ApplyConfig (ApplyPreset batches random +
+	// greaseSeed + sessionId into one rand read and copies p.CipherSuites;
+	// SupportedCurvesExtension.writeToUConn overwrites supportedCurves), so we
+	// skip building discarded default slices here.
 	hello := &clientHelloMsg{
 		vers:                         maxVersion,
 		compressionMethods:           []uint8{compressionNone},
-		random:                       make([]byte, 32),
 		extendedMasterSecret:         true,
 		ocspStapling:                 true,
 		scts:                         true,
 		serverName:                   hostnameInSNI(config.ServerName),
-		supportedCurves:              config.curvePreferences(maxVersion),
 		supportedPoints:              []uint8{pointFormatUncompressed},
 		secureRenegotiationSupported: true,
 		alpnProtocols:                config.NextProtos,
@@ -271,43 +379,6 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
 		hello.secureRenegotiation = c.clientFinished[:]
 	}
 
-	preferenceOrder := cipherSuitesPreferenceOrder
-	if !hasAESGCMHardwareSupport {
-		preferenceOrder = cipherSuitesPreferenceOrderNoAES
-	}
-	configCipherSuites := config.cipherSuites()
-	hello.cipherSuites = make([]uint16, 0, len(configCipherSuites))
-
-	for _, suiteId := range preferenceOrder {
-		suite := mutualCipherSuite(configCipherSuites, suiteId)
-		if suite == nil {
-			continue
-		}
-		// Don't advertise TLS 1.2-only cipher suites unless
-		// we're attempting TLS 1.2.
-		if maxVersion < VersionTLS12 && suite.flags&suiteTLS12 != 0 {
-			continue
-		}
-		hello.cipherSuites = append(hello.cipherSuites, suiteId)
-	}
-
-	_, err := io.ReadFull(config.rand(), hello.random)
-	if err != nil {
-		return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
-	}
-
-	// A random session ID is used to detect when the server accepted a ticket
-	// and is resuming a session (see RFC 5077). In TLS 1.3, it's always set as
-	// a compatibility measure (see RFC 8446, Section 4.1.2).
-	//
-	// The session ID is not set for QUIC connections (see RFC 9001, Section 8.4).
-	if c.quic == nil {
-		hello.sessionId = make([]byte, 32)
-		if _, err := io.ReadFull(config.rand(), hello.sessionId); err != nil {
-			return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
-		}
-	}
-
 	if maxVersion >= VersionTLS12 {
 		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms()
 	}
@@ -315,92 +386,20 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
 		hello.supportedSignatureAlgorithms = testingOnlyForceClientHelloSignatureAlgorithms
 	}
 
-	var keyShareKeys *keySharePrivateKeys
-	if hello.supportedVersions[0] == VersionTLS13 {
-		// Reset the list of ciphers when the client only supports TLS 1.3.
-		if len(hello.supportedVersions) == 1 {
-			hello.cipherSuites = nil
-		}
-		if fips140tls.Required() {
-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13FIPS...)
-		} else if hasAESGCMHardwareSupport {
-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
-		} else {
-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13NoAES...)
-		}
-
+	if hello.supportedVersions[0] == VersionTLS13 && len(config.CurvePreferences) != 0 {
+		hello.supportedCurves = config.curvePreferences(maxVersion)
 		if len(hello.supportedCurves) == 0 {
 			return nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
 		}
-		// curveID := hello.supportedCurves[0]
-		// keyShareKeys = &keySharePrivateKeys{curveID: curveID}
-		// // Note that if X25519MLKEM768 is supported, it will be first because
-		// // the preference order is fixed.
-		// if curveID == X25519MLKEM768 {
-		// 	keyShareKeys.ecdhe, err = generateECDHEKey(config.rand(), X25519)
-		// 	if err != nil {
-		// 		return nil, nil, nil, err
-		// 	}
-		// 	seed := make([]byte, mlkem.SeedSize)
-		// 	if _, err := io.ReadFull(config.rand(), seed); err != nil {
-		// 		return nil, nil, nil, err
-		// 	}
-		// 	keyShareKeys.mlkem, err = mlkem.NewDecapsulationKey768(seed)
-		// 	if err != nil {
-		// 		return nil, nil, nil, err
-		// 	}
-		// 	mlkemEncapsulationKey := keyShareKeys.mlkem.EncapsulationKey().Bytes()
-		// 	x25519EphemeralKey := keyShareKeys.ecdhe.PublicKey().Bytes()
-		// 	hello.keyShares = []keyShare{
-		// 		{group: X25519MLKEM768, data: append(mlkemEncapsulationKey, x25519EphemeralKey...)},
-		// 	}
-		// 	// If both X25519MLKEM768 and X25519 are supported, we send both key
-		// 	// shares (as a fallback) and we reuse the same X25519 ephemeral
-		// 	// key, as allowed by draft-ietf-tls-hybrid-design-09, Section 3.2.
-		// 	if slices.Contains(hello.supportedCurves, X25519) {
-		// 		hello.keyShares = append(hello.keyShares, keyShare{group: X25519, data: x25519EphemeralKey})
-		// 	}
-		// } else {
-		// 	if _, ok := curveForCurveID(curveID); !ok {
-		// 		return nil, nil, nil, errors.New("tls: CurvePreferences includes unsupported curve")
-		// 	}
-		// 	keyShareKeys.ecdhe, err = generateECDHEKey(config.rand(), curveID)
-		// 	if err != nil {
-		// 		return nil, nil, nil, err
-		// 	}
-		// 	hello.keyShares = []keyShare{{group: curveID, data: keyShareKeys.ecdhe.PublicKey().Bytes()}}
-		// }
 	}
-
-	// [UTLS] We don't need this, since it is not ready yet
-	// if c.quic != nil {
-	// 	p, err := c.quicGetTransportParameters()
-	// 	if err != nil {
-	// 		return nil, nil, nil, err
-	// 	}
-	// 	if p == nil {
-	// 		p = []byte{}
-	// 	}
-	// 	hello.quicTransportParameters = p
-	// }
 
 	var ech *echClientContext
 	if c.config.EncryptedClientHelloConfigList != nil {
-		if c.config.MinVersion != 0 && c.config.MinVersion < VersionTLS13 {
-			return nil, nil, nil, errors.New("tls: MinVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
-		}
-		if c.config.MaxVersion != 0 && c.config.MaxVersion <= VersionTLS12 {
-			return nil, nil, nil, errors.New("tls: MaxVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
-		}
-		echConfigs, err := parseECHConfigList(c.config.EncryptedClientHelloConfigList)
+		var err error
+		ech, err = c.makeECHClientContext()
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		echConfig := pickECHConfig(echConfigs)
-		if echConfig == nil {
-			return nil, nil, nil, errors.New("tls: EncryptedClientHelloConfigList contains no valid configs")
-		}
-		ech = &echClientContext{config: echConfig}
 		hello.encryptedClientHello = []byte{1} // indicate inner hello
 		// We need to explicitly set these 1.2 fields to nil, as we do not
 		// marshal them when encoding the inner hello, otherwise transcripts
@@ -409,24 +408,9 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
 		hello.ticketSupported = false
 		hello.secureRenegotiationSupported = false
 		hello.extendedMasterSecret = false
-
-		echPK, err := hpke.ParseHPKEPublicKey(ech.config.KemID, ech.config.PublicKey)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		suite, err := pickECHCipherSuite(ech.config.SymmetricCipherSuite)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		ech.kdfID, ech.aeadID = suite.KDFID, suite.AEADID
-		info := append([]byte("tls ech\x00"), ech.config.raw...)
-		ech.encapsulatedKey, ech.hpkeContext, err = hpke.SetupSender(ech.config.KemID, suite.KDFID, suite.AEADID, echPK, info)
-		if err != nil {
-			return nil, nil, nil, err
-		}
 	}
 
-	return hello, keyShareKeys, ech, nil
+	return hello, nil, ech, nil
 }
 
 // clientHandshakeWithOneState checks that exactly one expected state is set (1.2 or 1.3)
@@ -584,13 +568,27 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		return errors.New("tls: downgrade attempt detected, possibly due to a MitM attack or a broken middlebox")
 	}
 
-	// uTLS: do not create new handshakeState, use existing one
+	// uTLS: populate handshake state directly without redundant Hello/ServerHello
+	// struct round-trips through toPrivate13/toPublic13.
 	c.HandshakeState.ServerHello = serverHello.getPublicPtr()
 	if c.vers == VersionTLS13 {
-		hs13 := c.HandshakeState.toPrivate13()
-		hs13.serverHello = serverHello
-		hs13.hello = hello
-		hs13.echContext = ech
+		hs13 := clientHandshakeStateTLS13{
+			c:             c.HandshakeState.C,
+			serverHello:   serverHello,
+			hello:         hello,
+			keyShareKeys:  c.HandshakeState.State13.private13KeyShareKeys(),
+			session:       c.HandshakeState.Session,
+			binderKey:     c.HandshakeState.State13.BinderKey,
+			certReq:       c.HandshakeState.State13.CertReq.toPrivate(),
+			usingPSK:      c.HandshakeState.State13.UsingPSK,
+			sentDummyCCS:  c.HandshakeState.State13.SentDummyCCS,
+			suite:         c.HandshakeState.State13.Suite.toPrivate(),
+			transcript:    c.HandshakeState.State13.Transcript,
+			trafficSecret: c.HandshakeState.State13.TrafficSecret,
+			echContext:    ech,
+			uconn:         c.HandshakeState.uconn,
+			ctx:           ctx,
+		}
 		if session != nil && session.cipherSuite != 0 {
 			hh := cipherSuiteTLS13ByID(session.cipherSuite).hash
 			if c.HandshakeState.State13.EarlySecret != nil {
@@ -605,24 +603,54 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 			hs13.binderKey = binderKey
 			hs13.session = session
 		}
-		hs13.ctx = ctx
 		// In TLS 1.3, session tickets are delivered after the handshake.
 		err = hs13.handshake()
-		if handshakeState := hs13.toPublic13(); handshakeState != nil {
-			c.HandshakeState = *handshakeState
+		c.HandshakeState.C = hs13.c
+		if hs13.serverHello != serverHello {
+			c.HandshakeState.ServerHello = hs13.serverHello.getPublicPtr()
 		}
+		c.HandshakeState.Session = hs13.session
+		c.HandshakeState.MasterSecret = hs13.masterSecret.Secret()
+		c.HandshakeState.State13 = TLS13OnlyState{
+			KeyShareKeys:  hs13.keyShareKeys.ToPublic(),
+			EarlySecret:   hs13.earlySecret.Secret(),
+			BinderKey:     hs13.binderKey,
+			CertReq:       hs13.certReq.toPublic(),
+			UsingPSK:      hs13.usingPSK,
+			SentDummyCCS:  hs13.sentDummyCCS,
+			Suite:         hs13.suite.toPublic(),
+			TrafficSecret: hs13.trafficSecret,
+			Transcript:    hs13.transcript,
+		}
+		c.HandshakeState.State12 = TLS12OnlyState{}
+		c.HandshakeState.uconn = hs13.uconn
 		return err
 	}
 
-	hs12 := c.HandshakeState.toPrivate12()
-	hs12.serverHello = serverHello
-	hs12.hello = hello
-	hs12.ctx = ctx
-	hs12.session = session
-	err = hs12.handshake()
-	if handshakeState := hs12.toPublic12(); handshakeState != nil {
-		c.HandshakeState = *handshakeState
+	hs12 := clientHandshakeState{
+		c:            c.HandshakeState.C,
+		serverHello:  serverHello,
+		hello:        hello,
+		suite:        c.HandshakeState.State12.Suite.getPrivatePtr(),
+		session:      session,
+		masterSecret: c.HandshakeState.MasterSecret,
+		finishedHash: c.HandshakeState.State12.FinishedHash.getPrivateObj(),
+		uconn:        c.HandshakeState.uconn,
+		ctx:          ctx,
 	}
+	err = hs12.handshake()
+	c.HandshakeState.C = hs12.c
+	if hs12.serverHello != serverHello {
+		c.HandshakeState.ServerHello = hs12.serverHello.getPublicPtr()
+	}
+	c.HandshakeState.Session = hs12.session
+	c.HandshakeState.MasterSecret = hs12.masterSecret
+	c.HandshakeState.State12 = TLS12OnlyState{
+		Suite:        hs12.suite.getPublicObj(),
+		FinishedHash: hs12.finishedHash.getPublicObj(),
+	}
+	c.HandshakeState.State13 = TLS13OnlyState{}
+	c.HandshakeState.uconn = hs12.uconn
 	if err != nil {
 		return err
 	}

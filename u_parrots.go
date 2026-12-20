@@ -13,7 +13,6 @@ import (
 	"io"
 	randv2 "math/rand/v2"
 	"sort"
-	"strconv"
 
 	"github.com/refraction-networking/utls/dicttls"
 )
@@ -2769,33 +2768,33 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 	uconn.echCtx = ech
 	hello := uconn.HandshakeState.Hello
 
-	switch len(hello.Random) {
-	case 0:
-		hello.Random = make([]byte, 32)
-		_, err := io.ReadFull(uconn.config.rand(), hello.Random)
-		if err != nil {
-			return errors.New("tls: short read from Rand: " + err.Error())
-		}
-	case 32:
-	// carry on
-	default:
-		return errors.New("ClientHello expected length: 32 bytes. Got: " +
-			strconv.Itoa(len(hello.Random)) + " bytes")
-	}
-
 	if len(hello.CompressionMethods) == 0 {
 		hello.CompressionMethods = []uint8{compressionNone}
 	}
 
-	// Currently, GREASE is assumed to come from BoringSSL
-	var grease_bytes [2 * ssl_grease_last_index]byte
-	grease_extensions_seen := 0
-	_, err = io.ReadFull(uconn.config.rand(), grease_bytes[:])
-	if err != nil {
+	// Batch ClientHello random (32B), BoringSSL GREASE seeds, and optional
+	// TLS 1.3 compatibility session ID (32B; omitted for QUIC per RFC 9001
+	// Section 8.4) into a single io.ReadFull call.
+	const greaseBytesLen = 2 * ssl_grease_last_index
+	needSessionID := uconn.quic == nil
+	totalRand := 32 + greaseBytesLen
+	if needSessionID {
+		totalRand += 32
+	}
+	randBuf := make([]byte, totalRand)
+	if _, err = io.ReadFull(uconn.config.rand(), randBuf); err != nil {
 		return errors.New("tls: short read from Rand: " + err.Error())
 	}
+	hello.Random = randBuf[:32:32]
+	greaseBytes := randBuf[32 : 32+greaseBytesLen]
+	if needSessionID {
+		hello.SessionId = randBuf[32+greaseBytesLen : 64+greaseBytesLen : 64+greaseBytesLen]
+	}
+
+	// Currently, GREASE is assumed to come from BoringSSL
+	grease_extensions_seen := 0
 	for i := range uconn.greaseSeed {
-		uconn.greaseSeed[i] = binary.LittleEndian.Uint16(grease_bytes[2*i : 2*i+2])
+		uconn.greaseSeed[i] = binary.LittleEndian.Uint16(greaseBytes[2*i : 2*i+2])
 	}
 	if GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension1) == GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension2) {
 		uconn.greaseSeed[ssl_grease_extension2] ^= 0x1010
@@ -2807,20 +2806,6 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 		if isGREASEUint16(hello.CipherSuites[i]) { // just in case the user set a GREASE value instead of unGREASEd
 			hello.CipherSuites[i] = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_cipher)
 		}
-	}
-
-	// A random session ID is used to detect when the server accepted a ticket
-	// and is resuming a session (see RFC 5077). In TLS 1.3, it's always set as
-	// a compatibility measure (see RFC 8446, Section 4.1.2).
-	//
-	// The session ID is not set for QUIC connections (see RFC 9001, Section 8.4).
-	if uconn.quic == nil {
-		var sessionID [32]byte
-		_, err = io.ReadFull(uconn.config.rand(), sessionID[:])
-		if err != nil {
-			return err
-		}
-		uconn.HandshakeState.Hello.SessionId = sessionID[:]
 	}
 
 	uconn.Extensions = make([]TLSExtension, len(p.Extensions))

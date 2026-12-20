@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"golang.org/x/sys/cpu"
 )
 
 type cacheEntry struct {
@@ -21,6 +23,7 @@ const certCacheShards = 16
 type certCacheShard struct {
 	mu      sync.RWMutex
 	entries map[string]*cacheEntry
+	_       cpu.CacheLinePad
 }
 
 // certCache implements an intern table for reference counted x509.Certificates,

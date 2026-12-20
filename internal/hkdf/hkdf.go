@@ -136,8 +136,9 @@ func (st *hkdfState) initKey(key []byte, blockSize int) {
 	}
 }
 
-// expandInto writes HKDF-Expand(prk, info, len(out)) into out using st.
-func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
+// expandWithKeyInto writes HKDF-Expand(prk, info, len(out)) into out assuming
+// st.ipad and st.opad have already been initialized via st.initKey(prk, blockSize).
+func (st *hkdfState) expandWithKeyInto(k hashKind, info, out []byte) {
 	hashLen := k.size()
 	blockSize := k.blockSize()
 
@@ -148,8 +149,6 @@ func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
 	if n == 0 {
 		return
 	}
-
-	st.initKey(prk, blockSize)
 
 	var prev []byte
 	for i := 1; i <= n; i++ {
@@ -172,6 +171,23 @@ func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
 		prev = st.h.Sum(st.prev[:0])
 		copy(out[(i-1)*hashLen:], prev)
 	}
+}
+
+// expandInto writes HKDF-Expand(prk, info, len(out)) into out using st.
+func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
+	hashLen := k.size()
+	blockSize := k.blockSize()
+
+	n := (len(out) + hashLen - 1) / hashLen
+	if n > 255 {
+		panic("hkdf: requested key length too large")
+	}
+	if n == 0 {
+		return
+	}
+
+	st.initKey(prk, blockSize)
+	st.expandWithKeyInto(k, info, out)
 }
 
 func buildTLS13Label(st *hkdfState, label string, context []byte, length int) []byte {
@@ -259,6 +275,25 @@ func Expand(h crypto.Hash, prk []byte, info string, keyLength int) []byte {
 		infoBytes = unsafe.Slice(unsafe.StringData(info), len(info))
 	}
 	return ExpandBytes(h, prk, infoBytes, keyLength)
+}
+
+// ExpandTLS13TrafficKeys derives both the TLS 1.3 traffic "key" and "iv" from
+// secret in a single pooled hkdfState checkout and a single HMAC key schedule
+// initialization (RFC 8446, Section 7.3).
+func ExpandTLS13TrafficKeys(h crypto.Hash, secret, keyOut, ivOut []byte) {
+	kind := hashKindForHash(h)
+	blockSize := kind.blockSize()
+
+	st := getState(kind)
+	st.initKey(secret, blockSize)
+
+	keyInfo := buildTLS13Label(st, "key", nil, len(keyOut))
+	st.expandWithKeyInto(kind, keyInfo, keyOut)
+
+	ivInfo := buildTLS13Label(st, "iv", nil, len(ivOut))
+	st.expandWithKeyInto(kind, ivInfo, ivOut)
+
+	putState(st, kind)
 }
 
 // ExpandTLS13Label implements RFC 8446 Section 7.1 HKDF-Expand-Label using a
