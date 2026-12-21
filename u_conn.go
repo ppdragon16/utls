@@ -1022,6 +1022,10 @@ func (uconn *UConn) setTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []T
 		return fmt.Errorf("uTLS does not support 0x%X as max version", maxTLSVers)
 	}
 
+	if minTLSVers > maxTLSVers {
+		return fmt.Errorf("uTLS min version 0x%X exceeds max version 0x%X", minTLSVers, maxTLSVers)
+	}
+
 	if setHelloVersions {
 		uconn.HandshakeState.Hello.SupportedVersions = makeSupportedVersions(minTLSVers, maxTLSVers)
 	}
@@ -1094,6 +1098,9 @@ func MakeConnWithCompleteHandshake(tcpConn net.Conn, version uint16, cipherSuite
 }
 
 func makeSupportedVersions(minVers, maxVers uint16) []uint16 {
+	if minVers > maxVers {
+		return nil
+	}
 	a := make([]uint16, maxVers-minVers+1)
 	for i := range a {
 		a[i] = maxVers - uint16(i)

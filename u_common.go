@@ -396,10 +396,15 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 				}
 
 				// need to add (zero) data per each key share, [10, 10, 0, 1] => [10, 10, 0, 1, 0]
+				ksData := data["key_share"]
+				if len(ksData)%4 != 0 {
+					return errors.New("invalid key_share length")
+				}
 				fixedData := make([]byte, 0)
-				for i := 0; i < len(data["key_share"]); i += 4 {
-					fixedData = append(fixedData, data["key_share"][i:i+4]...)
-					for j := 0; j < int(data["key_share"][i+3]); j++ {
+				for i := 0; i < len(ksData); i += 4 {
+					fixedData = append(fixedData, ksData[i:i+4]...)
+					ksLen := int(ksData[i+2])<<8 | int(ksData[i+3])
+					for j := 0; j < ksLen; j++ {
 						fixedData = append(fixedData, 0)
 					}
 				}

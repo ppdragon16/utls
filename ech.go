@@ -71,9 +71,9 @@ func parseECHConfig(enc []byte) (skip bool, ec echConfig, err error) {
 	}
 	ec.raw = ec.raw[:int(ec.Length)+4]
 	if ec.Version != extensionEncryptedClientHello {
-		s.Skip(int(ec.Length))
 		return true, echConfig{}, nil
 	}
+	s = cryptobyte.String(ec.raw[4:])
 	if !s.ReadUint8(&ec.ConfigID) {
 		return false, echConfig{}, errMalformedECHConfig
 	}
@@ -120,6 +120,9 @@ func parseECHConfig(enc []byte) (skip bool, ec echConfig, err error) {
 		ec.Extensions = append(ec.Extensions, e)
 	}
 
+	if !s.Empty() {
+		return false, echConfig{}, errMalformedECHConfig
+	}
 	return false, ec, nil
 }
 

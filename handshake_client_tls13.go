@@ -378,6 +378,13 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	}
 
 	if len(hello.pskIdentities) > 0 {
+		if hs.uconn != nil && hs.uconn.ClientHelloID != HelloGolang {
+			// TODO: wait for someone who cares about PSK to implement
+			return errors.New("uTLS does not support reprocessing of PSK key triggered by HelloRetryRequest")
+		}
+		if hs.session == nil {
+			return c.sendAlert(alertInternalError)
+		}
 		pskSuite := cipherSuiteTLS13ByID(hs.session.cipherSuite)
 		if pskSuite == nil {
 			return c.sendAlert(alertInternalError)

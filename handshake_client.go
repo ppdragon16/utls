@@ -143,7 +143,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 
 	var keyShareKeys *keySharePrivateKeys
-	if hello.supportedVersions[0] == VersionTLS13 {
+	if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
 		// Reset the list of ciphers when the client only supports TLS 1.3.
 		if len(hello.supportedVersions) == 1 {
 			hello.cipherSuites = nil
@@ -416,7 +416,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	// identities) and ECH requires and forces TLS 1.3.
 	hello.ticketSupported = true && !echInner
 
-	if hello.supportedVersions[0] == VersionTLS13 {
+	if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
 		// Require DHE on resumption as it guarantees forward secrecy against
 		// compromise of the session ticket key. See RFC 8446, Section 4.2.9.
 		hello.pskModes = []uint8{pskModeDHE}

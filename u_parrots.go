@@ -2993,6 +2993,10 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 	if err != nil {
 		return err
 	}
+	if uconn.omitSNIExtension {
+		uconn.removeSNIExtension()
+	}
+	uconn.presetApplied = true
 
 	return nil
 }
@@ -3107,8 +3111,10 @@ func generateRandomizedSpec(
 	points := SupportedPointsExtension{SupportedPoints: []byte{pointFormatUncompressed}}
 
 	curveIDs := []CurveID{}
+	hasMLKEM := false
 	if r.FlipWeightedCoin(id.Weights.CurveIDs_Append_X25519) && p.TLSVersMax == VersionTLS13 {
 		curveIDs = append(curveIDs, X25519MLKEM768)
+		hasMLKEM = true
 	}
 	if r.FlipWeightedCoin(id.Weights.CurveIDs_Append_X25519) || p.TLSVersMax == VersionTLS13 {
 		curveIDs = append(curveIDs, X25519)
@@ -3167,7 +3173,7 @@ func generateRandomizedSpec(
 			if r.FlipWeightedCoin(id.Weights.KeyShare_Append_RandomGroups) {
 				ks.KeyShares = append(ks.KeyShares, KeyShare{Group: CurveP256})
 			}
-			if r.FlipWeightedCoin(id.Weights.KeyShare_Append_RandomGroups) {
+			if hasMLKEM && r.FlipWeightedCoin(id.Weights.KeyShare_Append_RandomGroups) {
 				ks.KeyShares = append([]KeyShare{{Group: X25519MLKEM768}}, ks.KeyShares...)
 			}
 		}

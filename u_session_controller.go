@@ -208,6 +208,7 @@ func (s *sessionController) setPskToUConn() {
 			allTrue(s.uconnRef.HandshakeState.Hello.PskIdentities, func(i int, psk *PskIdentity) bool {
 				return pskCommon.Identities[i].ObfuscatedTicketAge == psk.ObfuscatedTicketAge && sliceEq(pskCommon.Identities[i].Label, psk.Label)
 			}), "tls: setPskToUConn failed: only binders are allowed to change on state `PskAllSet`")
+		s.uconnRef.HandshakeState.Hello.PskBinders = pskCommon.Binders
 	}
 	s.uconnRef.HandshakeState.State13.BinderKey = pskCommon.BinderKey
 	s.state = PskExtAllSet
@@ -245,6 +246,22 @@ func (s *sessionController) overrideExtension(extension Initializable, override 
 
 // overridePskExt allows the user of utls to customize the psk extension.
 func (s *sessionController) overridePskExt(pskExt PreSharedKeyExtension) error {
+	panicOnNil("overrideExtension", pskExt)
+	if s.uconnRef.presetApplied {
+		found := false
+		for _, e := range s.uconnRef.Extensions {
+			if _, ok := e.(PreSharedKeyExtension); ok {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if pskExt.IsInitialized() {
+				return errors.New("tls: checkSessionExts failed: the user provided a psk, but the specification doesn't contain one")
+			}
+			return nil
+		}
+	}
 	return s.overrideExtension(pskExt, func() {
 		s.pskExtension = pskExt
 		for i, e := range s.uconnRef.Extensions {
@@ -258,6 +275,22 @@ func (s *sessionController) overridePskExt(pskExt PreSharedKeyExtension) error {
 
 // overrideSessionTicketExt allows the user of utls to customize the session ticket extension.
 func (s *sessionController) overrideSessionTicketExt(sessionTicketExt ISessionTicketExtension) error {
+	panicOnNil("overrideExtension", sessionTicketExt)
+	if s.uconnRef.presetApplied {
+		found := false
+		for _, e := range s.uconnRef.Extensions {
+			if _, ok := e.(ISessionTicketExtension); ok {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if sessionTicketExt.IsInitialized() {
+				return errors.New("tls: checkSessionExts failed: the user provided a session ticket, but the specification doesn't contain one")
+			}
+			return nil
+		}
+	}
 	return s.overrideExtension(sessionTicketExt, func() {
 		s.sessionTicketExt = sessionTicketExt
 		for i, e := range s.uconnRef.Extensions {
