@@ -400,7 +400,8 @@ type PubClientHelloMsg struct {
 
 	cachedPrivateHello   *clientHelloMsg // todo: further optimize to reduce clientHelloMsg construction
 	encryptedClientHello []byte
-	defaultBytes         [2]uint8 // per-hello backing for default CompressionMethods/SupportedPoints
+	defaultBytes         [2]uint8  // per-hello backing for default CompressionMethods/SupportedPoints
+	defaultVersions      [4]uint16 // per-hello backing for default SupportedVersions
 }
 
 func (chm *PubClientHelloMsg) copyToPrivate(dst *clientHelloMsg, ksScratch []keyShare) *clientHelloMsg {

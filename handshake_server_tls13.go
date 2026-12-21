@@ -472,6 +472,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 	return nil
 }
 
+var echConfirmZero8 [8]byte
+
 // cloneHash uses the encoding.BinaryMarshaler and encoding.BinaryUnmarshaler
 // interfaces implemented by standard library hashes to clone the state of in
 // to a new instance of h. It returns nil if the operation fails.
@@ -489,12 +491,14 @@ func cloneHash(in hash.Hash, h crypto.Hash) hash.Hash {
 	if err != nil {
 		return nil
 	}
-	out := h.New()
+	out := PooledHashNew(h)
 	unmarshaler, ok := out.(binaryMarshaler)
 	if !ok {
+		PooledHashPut(out)
 		return nil
 	}
 	if err := unmarshaler.UnmarshalBinary(state); err != nil {
+		PooledHashPut(out)
 		return nil
 	}
 	return out

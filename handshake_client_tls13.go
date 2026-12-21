@@ -114,14 +114,18 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 	if hs.echContext != nil {
 		confTranscript := cloneHash(hs.echContext.innerTranscript, hs.suite.hash)
 		confTranscript.Write(hs.serverHello.original[:30])
-		confTranscript.Write(make([]byte, 8))
+		confTranscript.Write(echConfirmZero8[:])
 		confTranscript.Write(hs.serverHello.original[38:])
-		acceptConfirmation := tls13.ExpandLabel(
+		var prkBuf [64]byte
+		prk := hkdf.ExtractInto(hs.suite.hash, prkBuf[:0], hs.echContext.innerHello.random, nil)
+		acceptConfirmation := hkdf.ExpandTLS13LabelFromTranscript(
 			hs.suite.hash,
-			hkdf.Extract(hs.suite.hash, hs.echContext.innerHello.random, nil),
+			prk,
 			"ech accept confirmation",
-			confTranscript.Sum(nil),
+			confTranscript,
 			8)
+		PooledHashPut(confTranscript)
+		clear(prkBuf[:])
 		if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.random[len(hs.serverHello.random)-8:]) == 1 {
 			hs.hello = hs.echContext.innerHello
 			c.serverName = c.config.ServerName
@@ -306,12 +310,17 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			}
 			confTranscript.Write(hrrHello)
 			hkdf.PutBufIfSet(hrrBuf)
-			acceptConfirmation := tls13.ExpandLabel(hs.suite.hash,
-				hkdf.Extract(hs.suite.hash, hs.echContext.innerHello.random, nil),
+			var prkBuf [64]byte
+			prk := hkdf.ExtractInto(hs.suite.hash, prkBuf[:0], hs.echContext.innerHello.random, nil)
+			acceptConfirmation := hkdf.ExpandTLS13LabelFromTranscript(
+				hs.suite.hash,
+				prk,
 				"hrr ech accept confirmation",
-				confTranscript.Sum(nil),
+				confTranscript,
 				8,
 			)
+			PooledHashPut(confTranscript)
+			clear(prkBuf[:])
 			if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.encryptedClientHello) == 1 {
 				hello = hs.echContext.innerHello
 				c.serverName = c.config.ServerName

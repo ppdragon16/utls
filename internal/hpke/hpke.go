@@ -26,27 +26,35 @@ type hkdfKDF struct {
 	hash crypto.Hash
 }
 
-func (kdf *hkdfKDF) LabeledExtract(sid []byte, salt []byte, label string, inputKey []byte) []byte {
+func (kdf *hkdfKDF) labeledExtractInto(dst, sid, salt []byte, label string, inputKey []byte) []byte {
 	buf := hkdf.GetBufOrMake(7 + len(sid) + len(label) + len(inputKey))
 	defer hkdf.PutBufIfSet(buf)
 	labeledIKM := buf[:0]
-	labeledIKM = append(labeledIKM, []byte("HPKE-v1")...)
+	labeledIKM = append(labeledIKM, "HPKE-v1"...)
 	labeledIKM = append(labeledIKM, sid...)
 	labeledIKM = append(labeledIKM, label...)
 	labeledIKM = append(labeledIKM, inputKey...)
-	return hkdf.Extract(kdf.hash, labeledIKM, salt)
+	return hkdf.ExtractInto(kdf.hash, dst[:0], labeledIKM, salt)
 }
 
-func (kdf *hkdfKDF) LabeledExpand(suiteID []byte, randomKey []byte, label string, info []byte, length uint16) []byte {
+func (kdf *hkdfKDF) LabeledExtract(sid []byte, salt []byte, label string, inputKey []byte) []byte {
+	return kdf.labeledExtractInto(make([]byte, 0, kdf.hash.Size()), sid, salt, label, inputKey)
+}
+
+func (kdf *hkdfKDF) labeledExpandInto(dst, suiteID, randomKey []byte, label string, info []byte, length uint16) []byte {
 	buf := hkdf.GetBufOrMake(2 + 7 + len(suiteID) + len(label) + len(info))
 	defer hkdf.PutBufIfSet(buf)
 	labeledInfo := buf[:0]
 	labeledInfo = byteorder.BEAppendUint16(labeledInfo, length)
-	labeledInfo = append(labeledInfo, []byte("HPKE-v1")...)
+	labeledInfo = append(labeledInfo, "HPKE-v1"...)
 	labeledInfo = append(labeledInfo, suiteID...)
 	labeledInfo = append(labeledInfo, label...)
 	labeledInfo = append(labeledInfo, info...)
-	return hkdf.ExpandBytes(kdf.hash, randomKey, labeledInfo, int(length))
+	return hkdf.ExpandBytesInto(kdf.hash, dst[:length], randomKey, labeledInfo)
+}
+
+func (kdf *hkdfKDF) LabeledExpand(suiteID []byte, randomKey []byte, label string, info []byte, length uint16) []byte {
+	return kdf.labeledExpandInto(make([]byte, length), suiteID, randomKey, label, info, length)
 }
 
 // dhKEM implements the KEM specified in RFC 9180, Section 4.1.
@@ -87,12 +95,18 @@ func newDHKem(kemID uint16) (dhKEM, error) {
 	}, nil
 }
 
-func (dh *dhKEM) ExtractAndExpand(dhKey, kemContext []byte) []byte {
-	eaePRK := dh.kdf.LabeledExtract(dh.suiteID[:], nil, "eae_prk", dhKey)
-	return dh.kdf.LabeledExpand(dh.suiteID[:], eaePRK, "shared_secret", kemContext, dh.nSecret)
+func (dh *dhKEM) extractAndExpandInto(dst, dhKey, kemContext []byte) []byte {
+	var eaePRKBuf [64]byte
+	defer clear(eaePRKBuf[:])
+	eaePRK := dh.kdf.labeledExtractInto(eaePRKBuf[:], dh.suiteID[:], nil, "eae_prk", dhKey)
+	return dh.kdf.labeledExpandInto(dst, dh.suiteID[:], eaePRK, "shared_secret", kemContext, dh.nSecret)
 }
 
-func (dh *dhKEM) Encap(pubRecipient *ecdh.PublicKey) (sharedSecret []byte, encapPub []byte, err error) {
+func (dh *dhKEM) ExtractAndExpand(dhKey, kemContext []byte) []byte {
+	return dh.extractAndExpandInto(make([]byte, dh.nSecret), dhKey, kemContext)
+}
+
+func (dh *dhKEM) encapInto(dst []byte, pubRecipient *ecdh.PublicKey) (sharedSecret []byte, encapPub []byte, err error) {
 	var privEph *ecdh.PrivateKey
 	if testingOnlyGenerateKey != nil {
 		privEph, err = testingOnlyGenerateKey()
@@ -121,10 +135,14 @@ func (dh *dhKEM) Encap(pubRecipient *ecdh.PublicKey) (sharedSecret []byte, encap
 		kemContext = append(kemContext, encPubRecip...)
 	}
 
-	return dh.ExtractAndExpand(dhVal, kemContext), encPubEph, nil
+	return dh.extractAndExpandInto(dst, dhVal, kemContext), encPubEph, nil
 }
 
-func (dh *dhKEM) Decap(encPubEph []byte, secRecipient *ecdh.PrivateKey) ([]byte, error) {
+func (dh *dhKEM) Encap(pubRecipient *ecdh.PublicKey) (sharedSecret []byte, encapPub []byte, err error) {
+	return dh.encapInto(make([]byte, dh.nSecret), pubRecipient)
+}
+
+func (dh *dhKEM) decapInto(dst, encPubEph []byte, secRecipient *ecdh.PrivateKey) ([]byte, error) {
 	pubEph, err := dh.dh.NewPublicKey(encPubEph)
 	if err != nil {
 		return nil, err
@@ -146,18 +164,18 @@ func (dh *dhKEM) Decap(encPubEph []byte, secRecipient *ecdh.PrivateKey) ([]byte,
 		kemContext = append(kemContext, encPubRecip...)
 	}
 
-	return dh.ExtractAndExpand(dhVal, kemContext), nil
+	return dh.extractAndExpandInto(dst, dhVal, kemContext), nil
+}
+
+func (dh *dhKEM) Decap(encPubEph []byte, secRecipient *ecdh.PrivateKey) ([]byte, error) {
+	return dh.decapInto(make([]byte, dh.nSecret), encPubEph, secRecipient)
 }
 
 type context struct {
 	aead cipher.AEAD
 
-	sharedSecret []byte
-
-	suiteID [10]byte
-
-	key       []byte
-	baseNonce []byte
+	baseNonce [12]byte
+	nonceLen  uint8
 
 	seqNum uint128
 }
@@ -219,8 +237,13 @@ func initContext(ctx *context, sharedSecret []byte, kemID, kdfID, aeadID uint16,
 		return errors.New("unsupported AEAD id")
 	}
 
-	pskIDHash := kdf.LabeledExtract(sid[:], nil, "psk_id_hash", nil)
-	infoHash := kdf.LabeledExtract(sid[:], nil, "info_hash", info)
+	var pskIDHashBuf, infoHashBuf, secretBuf, keyBuf [64]byte
+	defer func() {
+		clear(secretBuf[:])
+		clear(keyBuf[:])
+	}()
+	pskIDHash := kdf.labeledExtractInto(pskIDHashBuf[:], sid[:], nil, "psk_id_hash", nil)
+	infoHash := kdf.labeledExtractInto(infoHashBuf[:], sid[:], nil, "info_hash", info)
 	var ksBuf [65]byte
 	var ksContext []byte
 	if 1+len(pskIDHash)+len(infoHash) <= len(ksBuf) {
@@ -235,10 +258,9 @@ func initContext(ctx *context, sharedSecret []byte, kemID, kdfID, aeadID uint16,
 		ksContext = append(ksContext, infoHash...)
 	}
 
-	secret := kdf.LabeledExtract(sid[:], sharedSecret, "secret", nil)
+	secret := kdf.labeledExtractInto(secretBuf[:], sid[:], sharedSecret, "secret", nil)
 
-	key := kdf.LabeledExpand(sid[:], secret, "key", ksContext, uint16(aeadInfo.keySize) /* Nk - key size for AEAD */)
-	baseNonce := kdf.LabeledExpand(sid[:], secret, "base_nonce", ksContext, uint16(aeadInfo.nonceSize) /* Nn - nonce size for AEAD */)
+	key := kdf.labeledExpandInto(keyBuf[:], sid[:], secret, "key", ksContext, uint16(aeadInfo.keySize) /* Nk - key size for AEAD */)
 
 	aead, err := aeadInfo.aead(key)
 	if err != nil {
@@ -246,12 +268,10 @@ func initContext(ctx *context, sharedSecret []byte, kemID, kdfID, aeadID uint16,
 	}
 
 	*ctx = context{
-		aead:         aead,
-		sharedSecret: sharedSecret,
-		suiteID:      sid,
-		key:          key,
-		baseNonce:    baseNonce,
+		aead:     aead,
+		nonceLen: uint8(aeadInfo.nonceSize),
 	}
+	kdf.labeledExpandInto(ctx.baseNonce[:], sid[:], secret, "base_nonce", ksContext, uint16(aeadInfo.nonceSize) /* Nn - nonce size for AEAD */)
 	return nil
 }
 
@@ -260,7 +280,9 @@ func SetupSender(kemID, kdfID, aeadID uint16, pub *ecdh.PublicKey, info []byte) 
 	if err != nil {
 		return nil, nil, err
 	}
-	sharedSecret, encapsulatedKey, err := kem.Encap(pub)
+	var sharedSecretBuf [64]byte
+	defer clear(sharedSecretBuf[:])
+	sharedSecret, encapsulatedKey, err := kem.encapInto(sharedSecretBuf[:], pub)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -278,7 +300,9 @@ func SetupReceipient(kemID, kdfID, aeadID uint16, priv *ecdh.PrivateKey, info, e
 	if err != nil {
 		return nil, err
 	}
-	sharedSecret, err := kem.Decap(encPubEph, priv)
+	var sharedSecretBuf [64]byte
+	defer clear(sharedSecretBuf[:])
+	sharedSecret, err := kem.decapInto(sharedSecretBuf[:], encPubEph, priv)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +318,7 @@ func SetupReceipient(kemID, kdfID, aeadID uint16, priv *ecdh.PrivateKey, info, e
 func (ctx *context) nextNonce(buf *[16]byte) []byte {
 	ctx.seqNum.copyTo(buf)
 	nonce := buf[16-ctx.aead.NonceSize():]
-	for i := range ctx.baseNonce {
+	for i := 0; i < int(ctx.nonceLen); i++ {
 		nonce[i] ^= ctx.baseNonce[i]
 	}
 	return nonce

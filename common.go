@@ -1219,15 +1219,18 @@ func (c *Config) isVersionSupported(isClient bool, v uint16) bool {
 	return true
 }
 
-func (c *Config) supportedVersions(isClient bool) []uint16 {
-	versions := make([]uint16, 0, len(supportedVersions))
+func (c *Config) appendSupportedVersions(dst []uint16, isClient bool) []uint16 {
 	for _, v := range supportedVersions {
 		if !c.isVersionSupported(isClient, v) {
 			continue
 		}
-		versions = append(versions, v)
+		dst = append(dst, v)
 	}
-	return versions
+	return dst
+}
+
+func (c *Config) supportedVersions(isClient bool) []uint16 {
+	return c.appendSupportedVersions(make([]uint16, 0, len(supportedVersions)), isClient)
 }
 
 func (c *Config) maxSupportedVersion(isClient bool) uint16 {

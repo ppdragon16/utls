@@ -231,11 +231,11 @@ func ZeroHashLen(h crypto.Hash) []byte {
 	return zeroBuf[:hashKindForHash(h).size()]
 }
 
-// HMAC computes HMAC-Hash(key, data) using a pooled hkdfState.
-func HMAC(h crypto.Hash, key, data []byte) []byte {
+// HMACInto computes HMAC-Hash(key, data) and appends the digest to dst using a
+// pooled hkdfState. When cap(dst)-len(dst) >= h.Size(), it performs 0 heap allocations.
+func HMACInto(h crypto.Hash, dst, key, data []byte) []byte {
 	kind := hashKindForHash(h)
 	blockSize := kind.blockSize()
-	hashLen := kind.size()
 
 	st := getState(kind)
 	st.initKey(key, blockSize)
@@ -248,45 +248,61 @@ func HMAC(h crypto.Hash, key, data []byte) []byte {
 	st.h.Reset()
 	st.h.Write(st.opad[:blockSize])
 	st.h.Write(innerSum)
-	out := make([]byte, 0, hashLen)
-	out = st.h.Sum(out)
+	out := st.h.Sum(dst)
 
 	putState(st, kind)
 	return out
 }
 
-// Extract implements HKDF-Extract(salt, IKM) -> PRK (RFC 5869, Section 2.2).
-func Extract(h crypto.Hash, secret, salt []byte) []byte {
+// HMAC computes HMAC-Hash(key, data) using a pooled hkdfState.
+func HMAC(h crypto.Hash, key, data []byte) []byte {
+	kind := hashKindForHash(h)
+	return HMACInto(h, make([]byte, 0, kind.size()), key, data)
+}
+
+// ExtractInto implements HKDF-Extract(salt, IKM) -> PRK (RFC 5869, Section 2.2),
+// appending the result to dst without allocating when dst has enough capacity.
+func ExtractInto(h crypto.Hash, dst, secret, salt []byte) []byte {
 	kind := hashKindForHash(h)
 	if salt == nil {
 		// Use zeros of hash length as the default salt.
 		salt = zeroBuf[:kind.size()]
 	}
-	return HMAC(h, salt, secret)
+	return HMACInto(h, dst, salt, secret)
+}
+
+// Extract implements HKDF-Extract(salt, IKM) -> PRK (RFC 5869, Section 2.2).
+func Extract(h crypto.Hash, secret, salt []byte) []byte {
+	kind := hashKindForHash(h)
+	return ExtractInto(h, make([]byte, 0, kind.size()), secret, salt)
+}
+
+// ExpandBytesInto implements HKDF-Expand(PRK, info, len(dst)) -> OKM (RFC 5869,
+// Section 2.3), writing directly into dst without heap allocations.
+func ExpandBytesInto(h crypto.Hash, dst, prk, info []byte) []byte {
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+
+	n := (len(dst) + hashLen - 1) / hashLen
+	if n > 255 {
+		panic("hkdf: requested key length too large")
+	}
+	if n == 0 {
+		return dst
+	}
+
+	st := getState(kind)
+	st.expandInto(kind, prk, info, dst)
+	putState(st, kind)
+	return dst
 }
 
 // ExpandBytes implements HKDF-Expand(PRK, info, L) -> OKM (RFC 5869, Section 2.3)
 // taking info as a []byte without string conversion allocation.
 func ExpandBytes(h crypto.Hash, prk, info []byte, keyLength int) []byte {
-	kind := hashKindForHash(h)
-	hashLen := kind.size()
-
-	n := (keyLength + hashLen - 1) / hashLen
-	if n > 255 {
-		panic("hkdf: requested key length too large")
-	}
-
 	// out is always heap-allocated: the caller receives a long-lived secret
 	// or key that lives for the connection lifetime.
-	out := make([]byte, keyLength)
-	if n == 0 {
-		return out
-	}
-
-	st := getState(kind)
-	st.expandInto(kind, prk, info, out)
-	putState(st, kind)
-	return out
+	return ExpandBytesInto(h, make([]byte, keyLength), prk, info)
 }
 
 // Expand implements HKDF-Expand(PRK, info, L) -> OKM (RFC 5869, Section 2.3).

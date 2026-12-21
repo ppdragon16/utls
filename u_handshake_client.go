@@ -359,14 +359,13 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		return nil, nil, errors.New("tls: NextProtos values too large")
 	}
 
-	supportedVersions := config.supportedVersions(roleClient)
-	if len(supportedVersions) == 0 {
+	maxVersion := config.maxSupportedVersion(roleClient)
+	if maxVersion == 0 {
 		return nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
-	maxVersion := supportedVersions[0]
 
 	var supportedCurves []CurveID
-	if supportedVersions[0] == VersionTLS13 && len(config.CurvePreferences) != 0 {
+	if maxVersion == VersionTLS13 && len(config.CurvePreferences) != 0 {
 		supportedCurves = config.curvePreferences(maxVersion)
 		if len(supportedCurves) == 0 {
 			return nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
@@ -401,9 +400,9 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		SupportedCurves:              supportedCurves,
 		SecureRenegotiationSupported: true,
 		AlpnProtocols:                config.NextProtos,
-		SupportedVersions:            supportedVersions,
 		defaultBytes:                 [2]uint8{compressionNone, pointFormatUncompressed},
 	}
+	hello.SupportedVersions = config.appendSupportedVersions(hello.defaultVersions[:0], roleClient)
 	hello.CompressionMethods = hello.defaultBytes[0:1:1]
 	hello.SupportedPoints = hello.defaultBytes[1:2:2]
 

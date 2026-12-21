@@ -13,24 +13,14 @@ import (
 	"github.com/refraction-networking/utls/cryptobyte"
 )
 
-// The marshalingFunction type is an adapter to allow the use of ordinary
-// functions as cryptobyte.MarshalingValue.
-type marshalingFunction func(b *cryptobyte.Builder) error
-
-func (f marshalingFunction) Marshal(b *cryptobyte.Builder) error {
-	return f(b)
-}
-
 // addBytesWithLength appends a sequence of bytes to the cryptobyte.Builder. If
 // the length of the sequence is not the value specified, it produces an error.
 func addBytesWithLength(b *cryptobyte.Builder, v []byte, n int) {
-	b.AddValue(marshalingFunction(func(b *cryptobyte.Builder) error {
-		if len(v) != n {
-			return fmt.Errorf("invalid value length: expected %d, got %d", n, len(v))
-		}
-		b.AddBytes(v)
-		return nil
-	}))
+	if len(v) != n {
+		b.SetError(fmt.Errorf("invalid value length: expected %d, got %d", n, len(v)))
+		return
+	}
+	b.AddBytes(v)
 }
 
 // addUint64 appends a big-endian, 64-bit value to the cryptobyte.Builder.

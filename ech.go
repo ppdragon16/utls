@@ -220,8 +220,8 @@ func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, e
 
 // func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, error) {
 func encodeInnerClientHelloReorderOuterExts(inner *clientHelloMsg, maxNameLength int, outerExts []uint16) ([]byte, error) { // uTLS
-	var b cryptobyte.Builder
-	if err := inner.marshalMsgReorderOuterExtsTo(&b, true, outerExts); err != nil {
+	b := cryptobyte.NewBuilder(make([]byte, 0, 256))
+	if err := inner.marshalMsgReorderOuterExtsTo(b, true, outerExts); err != nil {
 		return nil, err
 	}
 	h, err := b.Bytes()
@@ -238,7 +238,12 @@ func encodeInnerClientHelloReorderOuterExts(inner *clientHelloMsg, maxNameLength
 	}
 	paddingLen += 31 - ((len(h) + paddingLen - 1) % 32)
 
-	return append(h, make([]byte, paddingLen)...), nil
+	if paddingLen > 0 {
+		oldLen := len(h)
+		h = slices.Grow(h, paddingLen)[:oldLen+paddingLen]
+		clear(h[oldLen:])
+	}
+	return h, nil
 }
 
 func skipUint8LengthPrefixed(s *cryptobyte.String) bool {
@@ -270,7 +275,7 @@ func extractRawExtensions(hello *clientHelloMsg) ([]rawExtension, error) {
 		!skipUint8LengthPrefixed(&s) { // compression methods
 		return nil, errors.New("tls: malformed outer client hello")
 	}
-	var rawExtensions []rawExtension
+	rawExtensions := make([]rawExtension, 0, 20)
 	var extensions cryptobyte.String
 	if !s.ReadUint16LengthPrefixed(&extensions) {
 		return nil, errors.New("tls: malformed outer client hello")
@@ -323,7 +328,7 @@ func decodeInnerClientHello(outer *clientHelloMsg, encoded []byte) (*clientHello
 		return nil, err
 	}
 
-	recon := cryptobyte.NewBuilder(nil)
+	recon := cryptobyte.NewBuilder(make([]byte, 0, len(outer.original)))
 	recon.AddUint8(typeClientHello)
 	recon.AddUint24LengthPrefixed(func(recon *cryptobyte.Builder) {
 		recon.AddBytes(versionAndRandom)
@@ -411,7 +416,7 @@ func decryptECHPayload(context *hpke.Receipient, hello, payload []byte) ([]byte,
 }
 
 func generateOuterECHExt(id uint8, kdfID, aeadID uint16, encodedKey []byte, payload []byte) ([]byte, error) {
-	var b cryptobyte.Builder
+	b := cryptobyte.NewBuilder(make([]byte, 0, 10+len(encodedKey)+len(payload)))
 	b.AddUint8(0) // outer
 	b.AddUint16(kdfID)
 	b.AddUint16(aeadID)
