@@ -152,17 +152,20 @@ func NewTLSConn(conn net.Conn, config *Config, isClient bool) *Conn {
 }
 
 func newTLSConn(conn net.Conn, config *Config, isClient, withRawInput bool) *Conn {
-	c := &Conn{
-		conn:     conn,
-		config:   config,
-		isClient: isClient,
-	}
+	c := &Conn{}
+	initTLSConn(c, conn, config, isClient, withRawInput)
+	return c
+}
+
+func initTLSConn(c *Conn, conn net.Conn, config *Config, isClient, withRawInput bool) {
+	c.conn = conn
+	c.config = config
+	c.isClient = isClient
 	c.hand = NewBytesBuffer()
 	if withRawInput {
 		c.rawInput = NewBytesBuffer()
 		c.rawInputN, _ = c.rawInput.(interface{ ReadFromN(io.Reader, int) error })
 	}
-	return c
 }
 
 // Access to net.Conn methods.

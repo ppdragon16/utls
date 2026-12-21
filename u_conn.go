@@ -69,6 +69,7 @@ type UConn struct {
 	helloClosed bool
 
 	// Embedded backing storage for 1:1 per-UConn structs to avoid separate heap allocations.
+	connVal             Conn
 	helloVal            PubClientHelloMsg
 	privateHelloVal     clientHelloMsg
 	privateKeySharesVal [4]keyShare
@@ -88,11 +89,12 @@ func newUClient(conn net.Conn, config *Config, clientHelloID ClientHelloID, with
 	if config == nil {
 		config = &Config{}
 	}
-	tlsConn := newTLSConn(conn, config, true, withRawInput)
 	uconn := &UConn{
-		Conn:          tlsConn,
 		ClientHelloID: clientHelloID,
 	}
+	initTLSConn(&uconn.connVal, conn, config, true, withRawInput)
+	tlsConn := &uconn.connVal
+	uconn.Conn = tlsConn
 	uconn.HandshakeState = PubClientHandshakeState{
 		C:     tlsConn,
 		Hello: &uconn.helloVal,
@@ -708,7 +710,8 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		Data: outerECHExt,
 	}
 
-	if err := uconn.MarshalClientHelloNoECH(); err != nil {
+	extDataOff, err := uconn.marshalClientHelloNoECH(echExtIdx)
+	if err != nil {
 		return err
 	}
 
@@ -717,6 +720,15 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 	encryptedInner, err := ech.hpkeContext.Seal(serializedOuter, encodedInner)
 	if err != nil {
 		return err
+	}
+	if len(encryptedInner) == len(payloadPlaceholder) && extDataOff >= 0 {
+		// Patch the sealed payload into both outerECHExt and the already-marshaled
+		// ClientHelloOuter in place, avoiding a second full ClientHello marshal.
+		payloadOff := len(outerECHExt) - len(encryptedInner)
+		copy(outerECHExt[payloadOff:], encryptedInner)
+		copy(uconn.HandshakeState.Hello.Raw[extDataOff+payloadOff:extDataOff+len(outerECHExt)], encryptedInner)
+		ech.outerECHPayload = outerECHExt
+		return nil
 	}
 	outerECHExt, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
 	if err != nil {
@@ -783,18 +795,23 @@ func (uconn *UConn) MarshalClientHello() error {
 // MarshalClientHelloNoECH marshals ClientHello as if there was no
 // ECH extension present.
 func (uconn *UConn) MarshalClientHelloNoECH() error {
+	_, err := uconn.marshalClientHelloNoECH(-1)
+	return err
+}
+
+func (uconn *UConn) marshalClientHelloNoECH(trackExtIdx int) (int, error) {
 	hello := uconn.HandshakeState.Hello
 	if hello == nil {
-		return errors.New("utls: nil HandshakeState.Hello")
+		return -1, errors.New("utls: nil HandshakeState.Hello")
 	}
 	if len(hello.SessionId) > 255 {
-		return errors.New("utls: SessionId length exceeds 255 bytes")
+		return -1, errors.New("utls: SessionId length exceeds 255 bytes")
 	}
 	if len(hello.CipherSuites) > 0x7fff {
-		return errors.New("utls: CipherSuites length exceeds 65535 bytes")
+		return -1, errors.New("utls: CipherSuites length exceeds 65535 bytes")
 	}
 	if len(hello.CompressionMethods) > 255 {
-		return errors.New("utls: CompressionMethods length exceeds 255 bytes")
+		return -1, errors.New("utls: CompressionMethods length exceeds 255 bytes")
 	}
 	headerLength := 2 + 32 + 1 + len(hello.SessionId) +
 		2 + len(hello.CipherSuites)*2 +
@@ -815,7 +832,7 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 			// If not padding - just add length of extension to total length
 			l := ext.Len()
 			if l < 0 {
-				return errors.New("utls: extension returned negative length")
+				return -1, errors.New("utls: extension returned negative length")
 			}
 			extLens[i] = l
 			extensionsLen += l
@@ -825,7 +842,7 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 				paddingExt = pe
 				paddingIdx = i
 			} else {
-				return errors.New("multiple padding extensions")
+				return -1, errors.New("multiple padding extensions")
 			}
 		}
 	}
@@ -835,14 +852,14 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 		paddingExt.Update(headerLength + 4 + extensionsLen + 2)
 		l := paddingExt.Len()
 		if l < 0 {
-			return errors.New("utls: padding extension returned negative length")
+			return -1, errors.New("utls: padding extension returned negative length")
 		}
 		extLens[paddingIdx] = l
 		extensionsLen += l
 	}
 
 	if extensionsLen > 0xffff {
-		return errors.New("utls: extensions length exceeds 65535 bytes")
+		return -1, errors.New("utls: extensions length exceeds 65535 bytes")
 	}
 
 	helloLen := headerLength
@@ -850,7 +867,7 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 		helloLen += 2 + extensionsLen // 2 bytes for extensions' length
 	}
 	if helloLen > 0xffffff {
-		return errors.New("utls: ClientHello length exceeds maximum handshake message size")
+		return -1, errors.New("utls: ClientHello length exceeds maximum handshake message size")
 	}
 
 	uconn.releaseRawHelloBuf()
@@ -871,12 +888,13 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 	raw = append(raw, uint8(len(hello.CompressionMethods)))
 	raw = append(raw, hello.CompressionMethods...)
 
+	trackedDataOff := -1
 	if len(uconn.Extensions) > 0 {
 		raw = binary.BigEndian.AppendUint16(raw, uint16(extensionsLen))
 		pos := len(raw)
 		if pos+extensionsLen > len(rawBuf) {
 			putBuf(rawBuf)
-			return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
+			return -1, errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
 				". Got: " + strconv.Itoa(pos+extensionsLen))
 		}
 		clear(rawBuf[pos : pos+extensionsLen])
@@ -884,13 +902,16 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 			extLen := extLens[i]
 			if pos+extLen > len(rawBuf) {
 				putBuf(rawBuf)
-				return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
+				return -1, errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
 					". Got: " + strconv.Itoa(pos+extLen))
+			}
+			if i == trackExtIdx {
+				trackedDataOff = pos + 4
 			}
 			n, err := ext.Read(rawBuf[pos : pos+extLen])
 			if err != nil && err != io.EOF {
 				putBuf(rawBuf)
-				return err
+				return -1, err
 			}
 			pos += n
 		}
@@ -899,12 +920,12 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 
 	if len(raw) != helloLen+4 {
 		putBuf(rawBuf)
-		return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
+		return -1, errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +
 			". Got: " + strconv.Itoa(len(raw)))
 	}
 
 	uconn.setRawHelloBuf(raw)
-	return nil
+	return trackedDataOff, nil
 }
 
 func (uconn *UConn) takeRawHelloBufLocked() []byte {

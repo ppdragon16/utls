@@ -642,18 +642,13 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 			uconn:         c.HandshakeState.uconn,
 			ctx:           ctx,
 		}
-		if session != nil && session.cipherSuite != 0 {
+		hs13.earlySecret = earlySecret
+		if session != nil && session.cipherSuite != 0 && c.HandshakeState.MasterSecret != nil {
 			if suite := cipherSuiteTLS13ByID(session.cipherSuite); suite != nil {
-				if c.HandshakeState.State13.EarlySecret != nil {
-					hs13.earlySecret = tls13.NewEarlySecretFromSecret(suite.hash, c.HandshakeState.State13.EarlySecret)
-				}
-				if c.HandshakeState.MasterSecret != nil {
-					hs13.masterSecret = tls13.NewMasterSecretFromSecret(suite.hash, c.HandshakeState.MasterSecret)
-				}
+				hs13.masterSecret = tls13.NewMasterSecretFromSecret(suite.hash, c.HandshakeState.MasterSecret)
 			}
 		}
 		if !sessionIsLocked {
-			hs13.earlySecret = earlySecret
 			hs13.binderKey = binderKey
 			hs13.session = session
 		}
