@@ -14,6 +14,13 @@ import (
 
 // var tlsmlkem = godebug.New("tlsmlkem") [uTLS]
 
+var (
+	precomputedDefaultCurvePreferencesTLS13  = []CurveID{X25519MLKEM768, X25519, CurveP256, CurveP384, CurveP521}[:5:5]
+	precomputedDefaultCurvePreferencesLegacy = []CurveID{X25519, CurveP256, CurveP384, CurveP521}[:4:4]
+	defaultCompressionMethods                = []uint8{compressionNone}[:1:1]
+	defaultSupportedPoints                   = []uint8{pointFormatUncompressed}[:1:1]
+)
+
 // defaultCurvePreferences is the default set of supported key exchanges, as
 // well as the preference order.
 func defaultCurvePreferences() []CurveID {
@@ -23,7 +30,7 @@ func defaultCurvePreferences() []CurveID {
 	// }
 	// [uTLS section ends]
 
-	return []CurveID{X25519MLKEM768, X25519, CurveP256, CurveP384, CurveP521}
+	return slices.Clone(precomputedDefaultCurvePreferencesTLS13)
 }
 
 // defaultSupportedSignatureAlgorithms contains the signature and hash algorithms that

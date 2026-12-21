@@ -1201,32 +1201,28 @@ const roleServer = false
 
 // var tls10server = godebug.New("tls10server") // [UTLS] unsupported
 
+func (c *Config) isVersionSupported(isClient bool, v uint16) bool {
+	if (c == nil || c.MinVersion == 0) && v < VersionTLS12 {
+		if isClient {
+			return false
+		}
+	}
+	if isClient && c != nil && c.EncryptedClientHelloConfigList != nil && v < VersionTLS13 {
+		return false
+	}
+	if c != nil && c.MinVersion != 0 && v < c.MinVersion {
+		return false
+	}
+	if c != nil && c.MaxVersion != 0 && v > c.MaxVersion {
+		return false
+	}
+	return true
+}
+
 func (c *Config) supportedVersions(isClient bool) []uint16 {
 	versions := make([]uint16, 0, len(supportedVersions))
 	for _, v := range supportedVersions {
-		// [uTLS] SECTION BEGIN
-		// if fips140tls.Required() && !slices.Contains(defaultSupportedVersionsFIPS, v) {
-		// 	continue
-		// }
-		// [uTLS] SECTION END
-		if (c == nil || c.MinVersion == 0) && v < VersionTLS12 {
-			// [uTLS SECTION BEGIN]
-			// Disable unsupported godebug package
-			// if isClient || tls10server.Value() != "1" {
-			// 	continue
-			// }
-			if isClient {
-				continue
-			}
-			// [uTLS SECTION END]
-		}
-		if isClient && c.EncryptedClientHelloConfigList != nil && v < VersionTLS13 {
-			continue
-		}
-		if c != nil && c.MinVersion != 0 && v < c.MinVersion {
-			continue
-		}
-		if c != nil && c.MaxVersion != 0 && v > c.MaxVersion {
+		if !c.isVersionSupported(isClient, v) {
 			continue
 		}
 		versions = append(versions, v)
@@ -1235,11 +1231,12 @@ func (c *Config) supportedVersions(isClient bool) []uint16 {
 }
 
 func (c *Config) maxSupportedVersion(isClient bool) uint16 {
-	supportedVersions := c.supportedVersions(isClient)
-	if len(supportedVersions) == 0 {
-		return 0
+	for _, v := range supportedVersions {
+		if c.isVersionSupported(isClient, v) {
+			return v
+		}
 	}
-	return supportedVersions[0]
+	return 0
 }
 
 // supportedVersionsFromMax returns a list of supported versions derived from a
@@ -1257,19 +1254,16 @@ func supportedVersionsFromMax(maxVersion uint16) []uint16 {
 }
 
 func (c *Config) curvePreferences(version uint16) []CurveID {
-	var curvePreferences []CurveID
-	// [uTLS] SECTION BEGIN
-	// if fips140tls.Required() {
-	// 	curvePreferences = slices.Clone(defaultCurvePreferencesFIPS)
-	// } else {
-	curvePreferences = defaultCurvePreferences()
-	// }
-	// [uTLS] SECTION END
-	if c != nil && len(c.CurvePreferences) != 0 {
-		curvePreferences = slices.DeleteFunc(curvePreferences, func(x CurveID) bool {
-			return !slices.Contains(c.CurvePreferences, x)
-		})
+	if c == nil || len(c.CurvePreferences) == 0 {
+		if version < VersionTLS13 {
+			return slices.Clone(precomputedDefaultCurvePreferencesLegacy)
+		}
+		return slices.Clone(precomputedDefaultCurvePreferencesTLS13)
 	}
+	curvePreferences := defaultCurvePreferences()
+	curvePreferences = slices.DeleteFunc(curvePreferences, func(x CurveID) bool {
+		return !slices.Contains(c.CurvePreferences, x)
+	})
 	if version < VersionTLS13 {
 		curvePreferences = slices.DeleteFunc(curvePreferences, isTLS13OnlyKeyExchange)
 	}
@@ -1277,21 +1271,24 @@ func (c *Config) curvePreferences(version uint16) []CurveID {
 }
 
 func (c *Config) supportsCurve(version uint16, curve CurveID) bool {
-	for _, cc := range c.curvePreferences(version) {
-		if cc == curve {
-			return true
-		}
+	if version < VersionTLS13 && isTLS13OnlyKeyExchange(curve) {
+		return false
 	}
-	return false
+	if !slices.Contains(precomputedDefaultCurvePreferencesTLS13, curve) {
+		return false
+	}
+	if c != nil && len(c.CurvePreferences) != 0 {
+		return slices.Contains(c.CurvePreferences, curve)
+	}
+	return true
 }
 
 // mutualVersion returns the protocol version to use given the advertised
 // versions of the peer. Priority is given to the peer preference order.
 func (c *Config) mutualVersion(isClient bool, peerVersions []uint16) (uint16, bool) {
-	supportedVersions := c.supportedVersions(isClient)
 	for _, peerVersion := range peerVersions {
 		for _, v := range supportedVersions {
-			if v == peerVersion {
+			if v == peerVersion && c.isVersionSupported(isClient, v) {
 				return v, true
 			}
 		}

@@ -338,7 +338,7 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 	return hello, nil
 }
 
-func (c *Conn) makeClientHelloForApplyPreset() (*PubClientHelloMsg, *echClientContext, error) {
+func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClientHelloMsg, *echClientContext, error) {
 	config := c.config
 
 	// [UTLS SECTION START]
@@ -363,21 +363,26 @@ func (c *Conn) makeClientHelloForApplyPreset() (*PubClientHelloMsg, *echClientCo
 	if len(supportedVersions) == 0 {
 		return nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
-	maxVersion := config.maxSupportedVersion(roleClient)
+	maxVersion := supportedVersions[0]
 
 	// Note: random, sessionId, cipherSuites, and supportedCurves are populated
 	// directly by ApplyPreset/ApplyConfig (ApplyPreset batches random +
 	// greaseSeed + sessionId into one rand read and copies p.CipherSuites;
 	// SupportedCurvesExtension.writeToUConn overwrites supportedCurves), so we
-	// skip building discarded default slices here.
-	hello := &PubClientHelloMsg{
+	// skip building discarded default slices here. Reuse uconn.HandshakeState.Hello
+	// allocated in newUClient when available.
+	hello := dst
+	if hello == nil {
+		hello = &PubClientHelloMsg{}
+	}
+	*hello = PubClientHelloMsg{
 		Vers:                         maxVersion,
-		CompressionMethods:           []uint8{compressionNone},
+		CompressionMethods:           defaultCompressionMethods,
 		Ems:                          true,
 		OcspStapling:                 true,
 		Scts:                         true,
 		ServerName:                   hostnameInSNI(config.ServerName),
-		SupportedPoints:              []uint8{pointFormatUncompressed},
+		SupportedPoints:              defaultSupportedPoints,
 		SecureRenegotiationSupported: true,
 		AlpnProtocols:                config.NextProtos,
 		SupportedVersions:            supportedVersions,

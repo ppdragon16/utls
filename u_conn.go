@@ -335,11 +335,15 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 		return nil
 	}
 
-	handshakeCtx, cancel := context.WithCancel(ctx)
-	// Note: defer this before starting the "interrupter" goroutine
-	// so that we can tell the difference between the input being canceled and
-	// this cancellation. In the former case, we need to close the connection.
-	defer cancel()
+	handshakeCtx := ctx
+	var cancel context.CancelFunc
+	if c.quic != nil || !c.isClient || (c.config != nil && c.config.GetClientCertificate != nil) {
+		handshakeCtx, cancel = context.WithCancel(ctx)
+		// Note: defer this before registering the cancellation callback
+		// so that we can tell the difference between the input being canceled and
+		// this cancellation. In the former case, we need to close the connection.
+		defer cancel()
+	}
 
 	// Register a cancellation callback if this context might be canceled.
 	// (The background context cannot).
@@ -753,14 +757,25 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 
 	extensionsLen := 0
 	var paddingExt *UtlsPaddingExtension // reference to padding extension, if present
-	for _, ext := range uconn.Extensions {
+	paddingIdx := -1
+	var extLensStack [32]int
+	var extLens []int
+	if len(uconn.Extensions) <= len(extLensStack) {
+		extLens = extLensStack[:len(uconn.Extensions)]
+	} else {
+		extLens = make([]int, len(uconn.Extensions))
+	}
+	for i, ext := range uconn.Extensions {
 		if pe, ok := ext.(*UtlsPaddingExtension); !ok {
 			// If not padding - just add length of extension to total length
-			extensionsLen += ext.Len()
+			l := ext.Len()
+			extLens[i] = l
+			extensionsLen += l
 		} else {
 			// If padding - process it later
 			if paddingExt == nil {
 				paddingExt = pe
+				paddingIdx = i
 			} else {
 				return errors.New("multiple padding extensions")
 			}
@@ -770,7 +785,9 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 	if paddingExt != nil {
 		// determine padding extension presence and length
 		paddingExt.Update(headerLength + 4 + extensionsLen + 2)
-		extensionsLen += paddingExt.Len()
+		l := paddingExt.Len()
+		extLens[paddingIdx] = l
+		extensionsLen += l
 	}
 
 	helloLen := headerLength
@@ -805,8 +822,8 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 				". Got: " + strconv.Itoa(pos+extensionsLen))
 		}
 		clear(rawBuf[pos : pos+extensionsLen])
-		for _, ext := range uconn.Extensions {
-			extLen := ext.Len()
+		for i, ext := range uconn.Extensions {
+			extLen := extLens[i]
 			if pos+extLen > len(rawBuf) {
 				putBuf(rawBuf)
 				return errors.New("utls: unexpected ClientHello length. Expected: " + strconv.Itoa(4+helloLen) +

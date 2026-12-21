@@ -2755,7 +2755,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 		return err
 	}
 
-	hello, ech, err := uconn.makeClientHelloForApplyPreset()
+	hello, ech, err := uconn.makeClientHelloForApplyPreset(uconn.HandshakeState.Hello)
 	if err != nil {
 		return err
 	}
@@ -2764,7 +2764,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 	uconn.echCtx = ech
 
 	if len(hello.CompressionMethods) == 0 {
-		hello.CompressionMethods = []uint8{compressionNone}
+		hello.CompressionMethods = defaultCompressionMethods
 	}
 
 	// Batch ClientHello random (32B), BoringSSL GREASE seeds, and optional

@@ -297,7 +297,9 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			hrrBuf := hkdf.GetBufOrMake(len(hs.serverHello.original))
 			hrrHello := hrrBuf[:len(hs.serverHello.original)]
 			copy(hrrHello, hs.serverHello.original)
-			hrrHello = bytes.Replace(hrrHello, hs.serverHello.encryptedClientHello, make([]byte, 8), 1)
+			if idx := bytes.Index(hrrHello, hs.serverHello.encryptedClientHello); idx >= 0 {
+				clear(hrrHello[idx : idx+len(hs.serverHello.encryptedClientHello)])
+			}
 			confTranscript.Write(hrrHello)
 			hkdf.PutBufIfSet(hrrBuf)
 			acceptConfirmation := tls13.ExpandLabel(hs.suite.hash,

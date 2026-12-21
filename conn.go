@@ -1789,11 +1789,15 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 		return nil
 	}
 
-	handshakeCtx, cancel := context.WithCancel(ctx)
-	// Note: defer this before starting the "interrupter" goroutine
-	// so that we can tell the difference between the input being canceled and
-	// this cancellation. In the former case, we need to close the connection.
-	defer cancel()
+	handshakeCtx := ctx
+	var cancel context.CancelFunc
+	if c.quic != nil || !c.isClient || (c.config != nil && c.config.GetClientCertificate != nil) {
+		handshakeCtx, cancel = context.WithCancel(ctx)
+		// Note: defer this before registering the cancellation callback
+		// so that we can tell the difference between the input being canceled and
+		// this cancellation. In the former case, we need to close the connection.
+		defer cancel()
+	}
 
 	if c.quic != nil {
 		c.quic.cancelc = handshakeCtx.Done()
