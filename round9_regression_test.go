@@ -254,6 +254,7 @@ func TestUConnHelloGolangTLS12RenegotiationDoesNotPanic(t *testing.T) {
 				t.Fatalf("initial handshake: %v", err)
 			}
 			firstRandom := append([]byte(nil), uconn.HandshakeState.Hello.Random...)
+			firstClientFinished := append([]byte(nil), uconn.clientFinished[:]...)
 
 			// Read triggers handleRenegotiation; must not panic.
 			_, _ = uconn.Read(make([]byte, 16))
@@ -263,6 +264,9 @@ func TestUConnHelloGolangTLS12RenegotiationDoesNotPanic(t *testing.T) {
 			renegCH := <-renegHelloCh
 			if bytes.Equal(renegCH.random, firstRandom) {
 				t.Fatalf("renegotiated ClientHello reused initial Random")
+			}
+			if !bytes.Equal(renegCH.secureRenegotiation, firstClientFinished) {
+				t.Fatalf("renegotiated ClientHello renegotiation_info = %x, want %x", renegCH.secureRenegotiation, firstClientFinished)
 			}
 		})
 	}

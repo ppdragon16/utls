@@ -433,11 +433,13 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 		}
 		clientHelloBytes, err := hs.clientHello.marshalWithoutBinders()
 		if err != nil {
+			PooledHashPut(transcript)
 			c.sendAlert(alertInternalError)
 			return err
 		}
 		transcript.Write(clientHelloBytes)
 		pskBinder := hs.suite.finishedHash(binderKey, transcript)
+		PooledHashPut(transcript)
 		if !hmac.Equal(hs.clientHello.pskBinders[i], pskBinder) {
 			c.sendAlert(alertDecryptError)
 			return errors.New("tls: invalid PSK binder")
@@ -579,6 +581,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) 
 		// Compute the acceptance message.
 		helloRetryRequest.encryptedClientHello = make([]byte, 8)
 		confTranscript := cloneHash(hs.transcript, hs.suite.hash)
+		defer PooledHashPut(confTranscript)
 		if err := transcriptMsg(helloRetryRequest, confTranscript); err != nil {
 			return nil, err
 		}
@@ -740,6 +743,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 	if hs.echContext != nil {
 		clear(hs.hello.random[32-8:])
 		echTranscript := cloneHash(hs.transcript, hs.suite.hash)
+		defer PooledHashPut(echTranscript)
 		echTranscript.Write(hs.clientHello.original)
 		if err := transcriptMsg(hs.hello, echTranscript); err != nil {
 			return err

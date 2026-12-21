@@ -1327,12 +1327,46 @@ func (c *UConn) handleRenegotiation() error {
 			return c.handshakeErr
 		}
 		c.HandshakeState.Hello.SessionTicket = nil
+		renegData := append([]byte(nil), c.clientFinished[:]...)
+		c.HandshakeState.Hello.SecureRenegotiation = renegData
+		renegExtFound := false
 		for _, ext := range c.Extensions {
-			if st, ok := ext.(*SessionTicketExtension); ok {
-				st.Ticket = nil
-				st.Session = nil
-				st.Initialized = false
+			switch ext := ext.(type) {
+			case *SessionTicketExtension:
+				ext.Ticket = nil
+				ext.Session = nil
+				ext.Initialized = false
+			case *RenegotiationInfoExtension:
+				ext.RenegotiatedConnection = renegData
+				renegExtFound = true
 			}
+		}
+		if !renegExtFound && c.HandshakeState.Hello.SecureRenegotiationSupported {
+			// RFC 5746 §3.5: renegotiation ClientHello must carry renegotiation_info
+			// with client_verify_data and must not repeat TLS_EMPTY_RENEGOTIATION_INFO_SCSV.
+			filteredSuites := c.HandshakeState.Hello.CipherSuites[:0]
+			for _, suite := range c.HandshakeState.Hello.CipherSuites {
+				if suite != scsvRenegotiation {
+					filteredSuites = append(filteredSuites, suite)
+				}
+			}
+			c.HandshakeState.Hello.CipherSuites = filteredSuites
+			renegExt := &RenegotiationInfoExtension{
+				Renegotiation:          c.config.Renegotiation,
+				RenegotiatedConnection: renegData,
+			}
+			insertAt := len(c.Extensions)
+			for i, ext := range c.Extensions {
+				if _, ok := ext.(*UtlsPaddingExtension); ok {
+					insertAt = i
+					break
+				}
+				if _, ok := ext.(PreSharedKeyExtension); ok {
+					insertAt = i
+					break
+				}
+			}
+			c.Extensions = append(c.Extensions[:insertAt], append([]TLSExtension{renegExt}, c.Extensions[insertAt:]...)...)
 		}
 	}
 	if c.handshakeErr = c.BuildHandshakeState(); c.handshakeErr != nil {
