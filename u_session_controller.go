@@ -3,6 +3,7 @@ package tls
 import (
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/refraction-networking/utls/internal/tls13"
 )
@@ -223,9 +224,12 @@ func (s *sessionController) shouldUpdateBinders() bool {
 	return (s.state == PskExtInitialized || s.state == PskExtAllSet)
 }
 
-func (s *sessionController) updateBinders() {
+func (s *sessionController) updateBinders() error {
 	uAssert(s.shouldUpdateBinders(), "tls: updateBinders failed: shouldn't update binders")
-	s.pskExtension.PatchBuiltHello(s.uconnRef.HandshakeState.Hello)
+	if err := s.pskExtension.PatchBuiltHello(s.uconnRef.HandshakeState.Hello); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 func (s *sessionController) overrideExtension(extension Initializable, override func(), initializedState sessionControllerState) error {
@@ -241,12 +245,27 @@ func (s *sessionController) overrideExtension(extension Initializable, override 
 
 // overridePskExt allows the user of utls to customize the psk extension.
 func (s *sessionController) overridePskExt(pskExt PreSharedKeyExtension) error {
-	return s.overrideExtension(pskExt, func() { s.pskExtension = pskExt }, PskExtInitialized)
+	return s.overrideExtension(pskExt, func() {
+		s.pskExtension = pskExt
+		for i, e := range s.uconnRef.Extensions {
+			if _, ok := e.(PreSharedKeyExtension); ok {
+				s.uconnRef.Extensions[i] = pskExt
+				pskExt.SetOmitEmptyPsk(s.uconnRef.config.OmitEmptyPsk)
+			}
+		}
+	}, PskExtInitialized)
 }
 
-// overridePskExt allows the user of utls to customize the session ticket extension.
+// overrideSessionTicketExt allows the user of utls to customize the session ticket extension.
 func (s *sessionController) overrideSessionTicketExt(sessionTicketExt ISessionTicketExtension) error {
-	return s.overrideExtension(sessionTicketExt, func() { s.sessionTicketExt = sessionTicketExt }, SessionTicketExtInitialized)
+	return s.overrideExtension(sessionTicketExt, func() {
+		s.sessionTicketExt = sessionTicketExt
+		for i, e := range s.uconnRef.Extensions {
+			if _, ok := e.(ISessionTicketExtension); ok {
+				s.uconnRef.Extensions[i] = sessionTicketExt
+			}
+		}
+	}, SessionTicketExtInitialized)
 }
 
 // syncSessionExts synchronizes the sessionController with the session-related

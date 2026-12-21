@@ -92,8 +92,9 @@ func (c *Roller) Dial(network, addr, serverName string) (*UConn, error) {
 			continue // on tls Dial error keep trying HelloIDs
 		}
 
+		id := client.ClientHelloID
 		c.HelloIDMu.Lock()
-		c.WorkingHelloID = &client.ClientHelloID
+		c.WorkingHelloID = &id
 		c.HelloIDMu.Unlock()
 		return client, err
 	}

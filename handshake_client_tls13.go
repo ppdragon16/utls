@@ -140,6 +140,10 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 				return errors.New("tls: unexpected server_name extension in server hello")
 			}
 		} else {
+			if c.echAccepted {
+				c.sendAlert(alertIllegalParameter)
+				return errors.New("tls: server rejected ECH after accepting it in HelloRetryRequest")
+			}
 			hs.echContext.echRejected = true
 		}
 	}
@@ -454,7 +458,26 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 				}
 			}
 			if !isInnerHello {
-				if err := hs.uconn.MarshalClientHelloNoECH(); err != nil {
+				echExtIdx := -1
+				var savedECHExt TLSExtension
+				if hs.echContext != nil && len(hs.echContext.outerECHPayload) > 0 {
+					for i, ext := range hs.uconn.Extensions {
+						if _, ok := ext.(EncryptedClientHelloExtension); ok {
+							echExtIdx = i
+							savedECHExt = ext
+							hs.uconn.Extensions[i] = &GenericExtension{
+								Id:   extensionEncryptedClientHello,
+								Data: hs.echContext.outerECHPayload,
+							}
+							break
+						}
+					}
+				}
+				err := hs.uconn.MarshalClientHelloNoECH()
+				if echExtIdx >= 0 {
+					hs.uconn.Extensions[echExtIdx] = savedECHExt
+				}
+				if err != nil {
 					return err
 				}
 				hs.hello.original = hs.uconn.HandshakeState.Hello.Raw

@@ -59,7 +59,8 @@ func (m *utlsCompressedCertificateMsg) unmarshal(data []byte) bool {
 	if !s.Skip(4) || // message type and uint24 length field
 		!s.ReadUint16(&m.algorithm) ||
 		!s.ReadUint24(&m.uncompressedLength) ||
-		!readUint24LengthPrefixed(&s, &m.compressedCertificateMessage) {
+		!readUint24LengthPrefixed(&s, &m.compressedCertificateMessage) ||
+		!s.Empty() {
 		return false
 	}
 	return true

@@ -277,7 +277,11 @@ func (g *GREASEEncryptedClientHelloExtension) Write(b []byte) (int, error) {
 	if !extData.ReadUint16LengthPrefixed(&ignored) {
 		return fullLen, errors.New("bad payload")
 	}
-	g.CandidatePayloadLens = []uint16{uint16(len(ignored) - cipherLen(g.cipherSuite.AeadId, 0))}
+	overhead := cipherLen(g.cipherSuite.AeadId, 0)
+	if len(ignored) < overhead {
+		return fullLen, errors.New("bad payload")
+	}
+	g.CandidatePayloadLens = []uint16{uint16(len(ignored) - overhead)}
 
 	return fullLen, nil
 }

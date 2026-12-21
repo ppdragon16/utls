@@ -268,6 +268,7 @@ type echClientContext struct {
 	aeadID          uint16
 	echRejected     bool
 	retryConfigs    []byte
+	outerECHPayload []byte
 }
 
 func (c *Conn) clientHandshake(ctx context.Context) (err error) {

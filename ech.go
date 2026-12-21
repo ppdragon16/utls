@@ -69,7 +69,7 @@ func parseECHConfig(enc []byte) (skip bool, ec echConfig, err error) {
 	if len(ec.raw) < int(ec.Length)+4 {
 		return false, echConfig{}, errMalformedECHConfig
 	}
-	ec.raw = ec.raw[:ec.Length+4]
+	ec.raw = ec.raw[:int(ec.Length)+4]
 	if ec.Version != extensionEncryptedClientHello {
 		s.Skip(int(ec.Length))
 		return true, echConfig{}, nil
@@ -132,7 +132,7 @@ func parseECHConfigList(data []byte) ([]echConfig, error) {
 	if !s.ReadUint16(&length) {
 		return nil, errMalformedECHConfig
 	}
-	if length != uint16(len(data)-2) {
+	if int(length) != len(data)-2 {
 		return nil, errMalformedECHConfig
 	}
 	var configs []echConfig
@@ -145,7 +145,7 @@ func parseECHConfigList(data []byte) ([]echConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		s = s[configLen+4:]
+		s = s[int(configLen)+4:]
 		if !skip {
 			configs = append(configs, ec)
 		}

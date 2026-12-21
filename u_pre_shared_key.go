@@ -279,6 +279,10 @@ func (e *UtlsPreSharedKeyExtension) PatchBuiltHello(hello *PubClientHelloMsg) er
 		private = hello.getPrivatePtr()
 	}
 	private.original = hello.Raw
+	defer func() {
+		// Release reference to the pooled Raw buffer on every exit path.
+		private.original = nil
+	}()
 	private.pskBinders = e.Binders // set the placeholder to the private Hello
 
 	//--- mirror loadSession() begin ---//
@@ -308,9 +312,6 @@ func (e *UtlsPreSharedKeyExtension) PatchBuiltHello(hello *PubClientHelloMsg) er
 	if out, err := b.Bytes(); err != nil || len(out) != len(private.original) {
 		return errors.New("tls: internal error: failed to update binders")
 	}
-
-	// Release reference to the pooled Raw buffer.
-	private.original = nil
 
 	//--- mirror loadSession() end ---//
 	e.Binders = pskBinders
@@ -405,32 +406,16 @@ func (e *FakePreSharedKeyExtension) Write(b []byte) (n int, err error) {
 	fullLen := len(b)
 	s := cryptobyte.String(b)
 
-	var identitiesLength uint16
-	if !s.ReadUint16(&identitiesLength) {
+	var identities cryptobyte.String
+	if !s.ReadUint16LengthPrefixed(&identities) {
 		return 0, errors.New("tls: invalid PSK extension")
 	}
 
 	// identities
-	for identitiesLength > 0 {
-		var identityLength uint16
-		if !s.ReadUint16(&identityLength) {
-			return 0, errors.New("tls: invalid PSK extension")
-		}
-		identitiesLength -= 2
-
-		if identityLength > identitiesLength {
-			return 0, errors.New("tls: invalid PSK extension")
-		}
-
+	for !identities.Empty() {
 		var identity []byte
-		if !s.ReadBytes(&identity, int(identityLength)) {
-			return 0, errors.New("tls: invalid PSK extension")
-		}
-
-		identitiesLength -= identityLength // identity
-
 		var obfuscatedTicketAge uint32
-		if !s.ReadUint32(&obfuscatedTicketAge) {
+		if !readUint16LengthPrefixed(&identities, &identity) || !identities.ReadUint32(&obfuscatedTicketAge) {
 			return 0, errors.New("tls: invalid PSK extension")
 		}
 
@@ -438,35 +423,21 @@ func (e *FakePreSharedKeyExtension) Write(b []byte) (n int, err error) {
 			Label:               identity,
 			ObfuscatedTicketAge: obfuscatedTicketAge,
 		})
-
-		identitiesLength -= 4 // obfuscated ticket age
 	}
 
-	var bindersLength uint16
-	if !s.ReadUint16(&bindersLength) {
+	var binders cryptobyte.String
+	if !s.ReadUint16LengthPrefixed(&binders) {
 		return 0, errors.New("tls: invalid PSK extension")
 	}
 
 	// binders
-	for bindersLength > 0 {
-		var binderLength uint8
-		if !s.ReadUint8(&binderLength) {
-			return 0, errors.New("tls: invalid PSK extension")
-		}
-		bindersLength -= 1
-
-		if uint16(binderLength) > bindersLength {
-			return 0, errors.New("tls: invalid PSK extension")
-		}
-
+	for !binders.Empty() {
 		var binder []byte
-		if !s.ReadBytes(&binder, int(binderLength)) {
+		if !readUint8LengthPrefixed(&binders, &binder) {
 			return 0, errors.New("tls: invalid PSK extension")
 		}
 
 		e.Binders = append(e.Binders, binder)
-
-		bindersLength -= uint16(binderLength)
 	}
 
 	return fullLen, nil

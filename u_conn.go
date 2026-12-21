@@ -34,6 +34,7 @@ type UConn struct {
 	sessionController *sessionController
 
 	clientHelloBuildStatus ClientHelloBuildStatus
+	presetApplied          bool
 	clientHelloSpec        *ClientHelloSpec
 
 	HandshakeState PubClientHandshakeState
@@ -150,7 +151,7 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 		uconn.clientHelloBuildStatus = BuildByGoTLS
 	} else {
 		uAssert(uconn.clientHelloBuildStatus == BuildByUtls || uconn.clientHelloBuildStatus == NotBuilt, "BuildHandshakeState failed: invalid call, client hello has already been built by go-tls")
-		if uconn.clientHelloBuildStatus == NotBuilt {
+		if !uconn.presetApplied {
 			err := uconn.applyPresetByID(uconn.ClientHelloID)
 			if err != nil {
 				return err
@@ -158,6 +159,7 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 			if uconn.omitSNIExtension {
 				uconn.removeSNIExtension()
 			}
+			uconn.presetApplied = true
 		}
 
 		err := uconn.ApplyConfig()
@@ -178,7 +180,9 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 		}
 
 		if loadSession {
-			uconn.uApplyPatch()
+			if err := uconn.uApplyPatch(); err != nil {
+				return err
+			}
 			uconn.sessionController.finalCheck()
 			uconn.clientHelloBuildStatus = BuildByUtls
 		}
@@ -216,13 +220,16 @@ func (uconn *UConn) uLoadSession() error {
 	return nil
 }
 
-func (uconn *UConn) uApplyPatch() {
+func (uconn *UConn) uApplyPatch() error {
 	helloLen := len(uconn.HandshakeState.Hello.Raw)
 	if uconn.sessionController.shouldUpdateBinders() {
-		uconn.sessionController.updateBinders()
+		if err := uconn.sessionController.updateBinders(); err != nil {
+			return err
+		}
 		uconn.sessionController.setPskToUConn()
 	}
 	uAssert(helloLen == len(uconn.HandshakeState.Hello.Raw), "tls: uApplyPatch Failed: the patch should never change the length of the marshaled clientHello")
+	return nil
 }
 
 func (uconn *UConn) DidTls12Resume() bool {
@@ -701,6 +708,7 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 	if err != nil {
 		return err
 	}
+	ech.outerECHPayload = outerECHExt
 	uconn.Extensions[echExtIdx] = &GenericExtension{
 		Id:   extensionEncryptedClientHello,
 		Data: outerECHExt,
@@ -866,10 +874,16 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 func (uconn *UConn) takeRawHelloBufLocked() []byte {
 	buf := uconn.rawHelloBuf
 	uconn.rawHelloBuf = nil
-	if buf != nil && uconn.HandshakeState.Hello != nil &&
-		len(uconn.HandshakeState.Hello.Raw) > 0 &&
-		&uconn.HandshakeState.Hello.Raw[0] == &buf[0] {
-		uconn.HandshakeState.Hello.Raw = nil
+	if buf != nil && uconn.HandshakeState.Hello != nil {
+		if len(uconn.HandshakeState.Hello.Raw) > 0 &&
+			&uconn.HandshakeState.Hello.Raw[0] == &buf[0] {
+			uconn.HandshakeState.Hello.Raw = nil
+		}
+		if cached := uconn.HandshakeState.Hello.cachedPrivateHello; cached != nil &&
+			len(cached.original) > 0 &&
+			&cached.original[0] == &buf[0] {
+			cached.original = nil
+		}
 	}
 	return buf
 }
@@ -1218,8 +1232,8 @@ func (c *UConn) handleRenegotiation() error {
 	defer c.enterHandshake()()
 
 	// [uTLS section begins]
-	if err = c.BuildHandshakeState(); err != nil {
-		return err
+	if c.handshakeErr = c.BuildHandshakeState(); c.handshakeErr != nil {
+		return c.handshakeErr
 	}
 	// [uTLS section ends]
 	if c.handshakeErr = c.clientHandshake(context.Background()); c.handshakeErr == nil {

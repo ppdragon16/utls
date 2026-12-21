@@ -37,9 +37,10 @@ type TransportParameters []TransportParameter
 func (tps TransportParameters) Marshal() []byte {
 	var b []byte
 	for _, tp := range tps {
+		val := tp.Value()
 		b = quicvarint.Append(b, tp.ID())
-		b = quicvarint.Append(b, uint64(len(tp.Value())))
-		b = append(b, tp.Value()...)
+		b = quicvarint.Append(b, uint64(len(val)))
+		b = append(b, val...)
 	}
 	return b
 }
@@ -268,7 +269,7 @@ func (*VersionInformation) GetGREASEVersion() uint32 {
 		return VERSION_GREASE
 	}
 
-	return uint32(randVal.Uint64()&math.MaxUint32) | 0x0a0a0a0a // all GREASE versions are in 0x?a?a?a?a
+	return (uint32(randVal.Uint64()) & 0xf0f0f0f0) | 0x0a0a0a0a // all GREASE versions are in 0x?a?a?a?a
 }
 
 type PaddingTransportParameter []byte
