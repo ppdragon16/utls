@@ -335,6 +335,15 @@ func (s *sessionController) syncSessionExts() error {
 			uAssert(numSessionExt == 0, "tls: checkSessionExts failed: multiple ISessionTicketExtensions in the extension list")
 			if s.sessionTicketExt == nil {
 				// If there isn't a user-provided session ticket extension, use the one from the spec
+				if ext.IsInitialized() {
+					if len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
+						return errors.New("utls: ECH does not support manual session ticket override")
+					}
+					if s.state != NoSession {
+						return errors.New("tls: checkSessionExts failed: conflicting pre-initialized session extensions in specification")
+					}
+					s.state = SessionTicketExtInitialized
+				}
 				s.sessionTicketExt = ext
 			} else {
 				// Otherwise, replace the one in the extension list with the user-provided one
@@ -345,6 +354,15 @@ func (s *sessionController) syncSessionExts() error {
 			uAssert(i == len(s.uconnRef.Extensions)-1, "tls: checkSessionExts failed: PreSharedKeyExtension must be the last extension")
 			if s.pskExtension == nil {
 				// If there isn't a user-provided psk extension, use the one from the spec
+				if ext.IsInitialized() {
+					if len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
+						return errors.New("utls: ECH does not support manual PSK override")
+					}
+					if s.state != NoSession {
+						return errors.New("tls: checkSessionExts failed: conflicting pre-initialized session extensions in specification")
+					}
+					s.state = PskExtInitialized
+				}
 				s.pskExtension = ext
 			} else {
 				// Otherwise, replace the one in the extension list with the user-provided one

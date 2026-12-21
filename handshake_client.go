@@ -531,8 +531,9 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		}
 
 		// For 0-RTT, the cipher suite has to match exactly, and we need to be
-		// offering the same ALPN.
-		if session.EarlyData && mutualCipherSuiteTLS13(hello.cipherSuites, session.cipherSuite) != nil {
+		// offering the same ALPN. Disable 0-RTT on ECH inner hellos until
+		// QUIC early-key derivation operates on ech.innerHello directly.
+		if !echInner && session.EarlyData && mutualCipherSuiteTLS13(hello.cipherSuites, session.cipherSuite) != nil {
 			for _, alpn := range hello.alpnProtocols {
 				if alpn == session.alpnProtocol {
 					hello.earlyData = true

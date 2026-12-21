@@ -311,6 +311,9 @@ func (uconn *UConn) SetClientRandom(r []byte) error {
 func (uconn *UConn) SetSNI(sni string) {
 	hname := hostnameInSNI(sni)
 	uconn.config.ServerName = hname
+	if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
+		return
+	}
 	for _, ext := range uconn.Extensions {
 		sniExt, ok := ext.(*SNIExtension)
 		if ok {
@@ -768,6 +771,17 @@ func (uconn *UConn) MarshalClientHello() error {
 				return err
 			}
 		}
+
+		// Always enforce the ECH outer PublicName on the outer ClientHello's
+		// SNI extension so SetSNI() or post-ApplyPreset ECH configuration can
+		// never leak the private inner ServerName in plaintext.
+		publicName := hostnameInSNI(string(ech.config.PublicName))
+		for _, ext := range uconn.Extensions {
+			if sniExt, ok := ext.(*SNIExtension); ok {
+				sniExt.ServerName = publicName
+			}
+		}
+		uconn.HandshakeState.Hello.ServerName = publicName
 
 		inner, err := uconn.makeECHInnerClientHello()
 		if err != nil {
@@ -1302,6 +1316,25 @@ func (c *UConn) handleRenegotiation() error {
 	defer c.enterHandshake()()
 
 	// [uTLS section begins]
+	if c.ClientHelloID == HelloGolang {
+		c.clientHelloBuildStatus = NotBuilt
+	} else {
+		if len(c.HandshakeState.Hello.Random) != 32 {
+			c.HandshakeState.Hello.Random = make([]byte, 32)
+		}
+		if _, err := io.ReadFull(c.config.rand(), c.HandshakeState.Hello.Random); err != nil {
+			c.handshakeErr = errors.New("tls: short read from Rand: " + err.Error())
+			return c.handshakeErr
+		}
+		c.HandshakeState.Hello.SessionTicket = nil
+		for _, ext := range c.Extensions {
+			if st, ok := ext.(*SessionTicketExtension); ok {
+				st.Ticket = nil
+				st.Session = nil
+				st.Initialized = false
+			}
+		}
+	}
 	if c.handshakeErr = c.BuildHandshakeState(); c.handshakeErr != nil {
 		return c.handshakeErr
 	}

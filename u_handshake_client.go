@@ -496,22 +496,24 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		earlySecret *tls13.EarlySecret
 		binderKey   []byte
 	)
-	if !sessionIsLocked {
-		// [uTLS section ends]
+	if c.handshakes == 0 {
+		if !sessionIsLocked {
+			// [uTLS section ends]
 
-		session, earlySecret, binderKey, err = c.loadSession(hello)
+			session, earlySecret, binderKey, err = c.loadSession(hello)
 
-		// [uTLS section start]
-	} else {
-		session = c.HandshakeState.Session
+			// [uTLS section start]
+		} else {
+			session = c.HandshakeState.Session
 
-		if c.HandshakeState.State13.EarlySecret != nil && session != nil {
-			if cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite); cipherSuite != nil {
-				earlySecret = tls13.NewEarlySecretFromSecret(cipherSuite.hash, c.HandshakeState.State13.EarlySecret)
+			if c.HandshakeState.State13.EarlySecret != nil && session != nil {
+				if cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite); cipherSuite != nil {
+					earlySecret = tls13.NewEarlySecretFromSecret(cipherSuite.hash, c.HandshakeState.State13.EarlySecret)
+				}
 			}
-		}
 
-		binderKey = c.HandshakeState.State13.BinderKey
+			binderKey = c.HandshakeState.State13.BinderKey
+		}
 	}
 	// [uTLS section ends]
 	if err != nil {

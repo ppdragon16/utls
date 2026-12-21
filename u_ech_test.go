@@ -76,6 +76,9 @@ func TestECHManualSessionOverrideReturnsErrorWithoutPanic(t *testing.T) {
 			ClientSessionCache: tls.NewLRUClientSessionCache(1),
 		}
 		uconn := tls.UClient(nil, cfg, tls.HelloChrome_133)
+		if err := uconn.BuildHandshakeStateWithoutSession(); err != nil {
+			t.Fatalf("BuildHandshakeStateWithoutSession: %v", err)
+		}
 		ticketExt := &tls.SessionTicketExtension{
 			Initialized: true,
 			Ticket:      []byte("ticket"),
@@ -85,8 +88,8 @@ func TestECHManualSessionOverrideReturnsErrorWithoutPanic(t *testing.T) {
 			t.Fatalf("SetSessionTicketExtension before ECH: %v", err)
 		}
 		cfg.EncryptedClientHelloConfigList = dummyECH
-		if err := uconn.BuildHandshakeState(); err == nil || !strings.Contains(err.Error(), "ECH") {
-			t.Fatalf("BuildHandshakeState with ECH + manual ticket = %v, want ECH error", err)
+		if err := uconn.BuildHandshakeState(); err == nil || !strings.Contains(err.Error(), "manual session ticket override") {
+			t.Fatalf("BuildHandshakeState with ECH + manual ticket = %v, want manual session ticket override ECH error", err)
 		}
 	})
 
