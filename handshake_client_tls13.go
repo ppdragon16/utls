@@ -658,6 +658,7 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: invalid server key share")
 	}
+	var hybridShared [64]byte
 	if hs.serverHello.serverShare.group == X25519MLKEM768 {
 		if hs.keyShareKeys.mlkem == nil {
 			return c.sendAlert(alertInternalError)
@@ -668,7 +669,13 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: invalid X25519MLKEM768 server key share")
 		}
-		sharedKey = append(mlkemShared, sharedKey...)
+		if len(mlkemShared)+len(sharedKey) <= len(hybridShared) {
+			n := copy(hybridShared[:], mlkemShared)
+			n += copy(hybridShared[n:], sharedKey)
+			sharedKey = hybridShared[:n]
+		} else {
+			sharedKey = append(mlkemShared, sharedKey...)
+		}
 	}
 	// [uTLS] SECTION BEGIN
 	if hs.serverHello.serverShare.group == X25519Kyber768Draft00 {
@@ -681,7 +688,13 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: invalid X25519Kyber768Draft00 server key share")
 		}
-		sharedKey = append(sharedKey, kyberShared...)
+		if len(sharedKey)+len(kyberShared) <= len(hybridShared) {
+			n := copy(hybridShared[:], sharedKey)
+			n += copy(hybridShared[n:], kyberShared)
+			sharedKey = hybridShared[:n]
+		} else {
+			sharedKey = append(sharedKey, kyberShared...)
+		}
 	}
 	// [uTLS] SECTION END
 	c.curveID = hs.serverHello.serverShare.group
@@ -692,6 +705,7 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 	}
 
 	clientSecret, serverSecret, masterSecret := earlySecret.DeriveHandshakeSecrets(sharedKey, hs.transcript)
+	clear(hybridShared[:])
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
 	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
 

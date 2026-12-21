@@ -69,9 +69,13 @@ type UConn struct {
 	helloClosed bool
 
 	// Embedded backing storage for 1:1 per-UConn structs to avoid separate heap allocations.
-	helloVal        PubClientHelloMsg
-	sessionCtrlVal  sessionController
-	keyShareKeysVal KeySharePrivateKeys
+	helloVal            PubClientHelloMsg
+	privateHelloVal     clientHelloMsg
+	privateKeySharesVal [4]keyShare
+	serverHelloVal      PubServerHelloMsg
+	suite13Val          PubCipherSuiteTLS13
+	sessionCtrlVal      sessionController
+	keyShareKeysVal     KeySharePrivateKeys
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.

@@ -2910,7 +2910,8 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 				ext.Value = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension1)
 			case 1:
 				ext.Value = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension2)
-				ext.Body = []byte{0}
+				ext.defaultBody[0] = 0
+				ext.Body = ext.defaultBody[:1:1]
 			default:
 				return errors.New("at most 2 grease extensions are supported")
 			}
@@ -3040,7 +3041,6 @@ func generateRandomizedSpec(
 		return p, fmt.Errorf("using non-randomized ClientHelloID %v to generate randomized spec", id.Client)
 	}
 
-	p.CipherSuites = defaultCipherSuites()
 	shuffledSuites, err := shuffledCiphers(r)
 	if err != nil {
 		return p, err

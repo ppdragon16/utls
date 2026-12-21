@@ -443,7 +443,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 // and performs client TLS handshake with that state
 func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	// [uTLS section begins]
-	hello := c.HandshakeState.Hello.getPrivatePtr()
+	hello := c.HandshakeState.Hello.copyToPrivate(&c.privateHelloVal, c.privateKeySharesVal[:])
 	ech := c.echCtx
 	defer func() {
 		if c.HandshakeState.Hello != nil {
@@ -603,7 +603,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 
 	// uTLS: populate handshake state directly without redundant Hello/ServerHello
 	// struct round-trips through toPrivate13/toPublic13.
-	c.HandshakeState.ServerHello = serverHello.getPublicPtr()
+	c.HandshakeState.ServerHello = serverHello.copyToPublic(&c.serverHelloVal)
 	if c.vers == VersionTLS13 {
 		var ksPrivate keySharePrivateKeys
 		var ksPtr *keySharePrivateKeys
@@ -656,7 +656,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		err = hs13.handshake()
 		c.HandshakeState.C = hs13.c
 		if hs13.serverHello != serverHello {
-			c.HandshakeState.ServerHello = hs13.serverHello.getPublicPtr()
+			c.HandshakeState.ServerHello = hs13.serverHello.copyToPublic(&c.serverHelloVal)
 		}
 		c.HandshakeState.Session = hs13.session
 		c.HandshakeState.MasterSecret = hs13.masterSecret.Secret()
@@ -681,7 +681,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 			CertReq:       hs13.certReq.toPublic(),
 			UsingPSK:      hs13.usingPSK,
 			SentDummyCCS:  hs13.sentDummyCCS,
-			Suite:         hs13.suite.toPublic(),
+			Suite:         hs13.suite.copyToPublic(&c.suite13Val),
 			TrafficSecret: hs13.trafficSecret,
 			Transcript:    hs13.transcript,
 		}

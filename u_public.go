@@ -239,17 +239,24 @@ type PubCipherSuiteTLS13 struct {
 	Hash   crypto.Hash
 }
 
+func (c *cipherSuiteTLS13) copyToPublic(dst *PubCipherSuiteTLS13) *PubCipherSuiteTLS13 {
+	if c == nil {
+		return nil
+	}
+	*dst = PubCipherSuiteTLS13{
+		Id:     c.id,
+		KeyLen: c.keyLen,
+		Aead:   c.aead,
+		Hash:   c.hash,
+	}
+	return dst
+}
+
 func (c *cipherSuiteTLS13) toPublic() *PubCipherSuiteTLS13 {
 	if c == nil {
 		return nil
-	} else {
-		return &PubCipherSuiteTLS13{
-			Id:     c.id,
-			KeyLen: c.keyLen,
-			Aead:   c.aead,
-			Hash:   c.hash,
-		}
 	}
+	return c.copyToPublic(&PubCipherSuiteTLS13{})
 }
 
 func (c *PubCipherSuiteTLS13) toPrivate() *cipherSuiteTLS13 {
@@ -322,34 +329,41 @@ func (shm *PubServerHelloMsg) getPrivatePtr() *serverHelloMsg {
 	}
 }
 
+func (shm *serverHelloMsg) copyToPublic(dst *PubServerHelloMsg) *PubServerHelloMsg {
+	if shm == nil {
+		return nil
+	}
+	*dst = PubServerHelloMsg{
+		Raw:                          shm.original,
+		Vers:                         shm.vers,
+		Random:                       shm.random,
+		SessionId:                    shm.sessionId,
+		CipherSuite:                  shm.cipherSuite,
+		CompressionMethod:            shm.compressionMethod,
+		NextProtoNeg:                 shm.nextProtoNeg,
+		NextProtos:                   shm.nextProtos,
+		OcspStapling:                 shm.ocspStapling,
+		Scts:                         shm.scts,
+		ExtendedMasterSecret:         shm.extendedMasterSecret,
+		TicketSupported:              shm.ticketSupported,
+		SecureRenegotiation:          shm.secureRenegotiation,
+		SecureRenegotiationSupported: shm.secureRenegotiationSupported,
+		AlpnProtocol:                 shm.alpnProtocol,
+		SupportedVersion:             shm.supportedVersion,
+		ServerShare:                  shm.serverShare.ToPublic(),
+		SelectedIdentityPresent:      shm.selectedIdentityPresent,
+		SelectedIdentity:             shm.selectedIdentity,
+		Cookie:                       shm.cookie,
+		SelectedGroup:                shm.selectedGroup,
+	}
+	return dst
+}
+
 func (shm *serverHelloMsg) getPublicPtr() *PubServerHelloMsg {
 	if shm == nil {
 		return nil
-	} else {
-		return &PubServerHelloMsg{
-			Raw:                          shm.original,
-			Vers:                         shm.vers,
-			Random:                       shm.random,
-			SessionId:                    shm.sessionId,
-			CipherSuite:                  shm.cipherSuite,
-			CompressionMethod:            shm.compressionMethod,
-			NextProtoNeg:                 shm.nextProtoNeg,
-			NextProtos:                   shm.nextProtos,
-			OcspStapling:                 shm.ocspStapling,
-			Scts:                         shm.scts,
-			ExtendedMasterSecret:         shm.extendedMasterSecret,
-			TicketSupported:              shm.ticketSupported,
-			SecureRenegotiation:          shm.secureRenegotiation,
-			SecureRenegotiationSupported: shm.secureRenegotiationSupported,
-			AlpnProtocol:                 shm.alpnProtocol,
-			SupportedVersion:             shm.supportedVersion,
-			ServerShare:                  shm.serverShare.ToPublic(),
-			SelectedIdentityPresent:      shm.selectedIdentityPresent,
-			SelectedIdentity:             shm.selectedIdentity,
-			Cookie:                       shm.cookie,
-			SelectedGroup:                shm.selectedGroup,
-		}
 	}
+	return shm.copyToPublic(&PubServerHelloMsg{})
 }
 
 type PubClientHelloMsg struct {
@@ -389,46 +403,63 @@ type PubClientHelloMsg struct {
 	defaultBytes         [2]uint8 // per-hello backing for default CompressionMethods/SupportedPoints
 }
 
+func (chm *PubClientHelloMsg) copyToPrivate(dst *clientHelloMsg, ksScratch []keyShare) *clientHelloMsg {
+	if chm == nil {
+		return nil
+	}
+	var privKS []keyShare
+	if n := len(chm.KeyShares); n > 0 {
+		if n <= len(ksScratch) {
+			privKS = ksScratch[:n]
+		} else {
+			privKS = make([]keyShare, n)
+		}
+		for i, ks := range chm.KeyShares {
+			privKS[i] = ks.ToPrivate()
+		}
+	}
+	*dst = clientHelloMsg{
+		original:                         chm.Raw,
+		vers:                             chm.Vers,
+		random:                           chm.Random,
+		sessionId:                        chm.SessionId,
+		cipherSuites:                     chm.CipherSuites,
+		compressionMethods:               chm.CompressionMethods,
+		serverName:                       chm.ServerName,
+		ocspStapling:                     chm.OcspStapling,
+		supportedCurves:                  chm.SupportedCurves,
+		supportedPoints:                  chm.SupportedPoints,
+		ticketSupported:                  chm.TicketSupported,
+		sessionTicket:                    chm.SessionTicket,
+		supportedSignatureAlgorithms:     chm.SupportedSignatureAlgorithms,
+		supportedSignatureAlgorithmsCert: chm.SupportedSignatureAlgorithmsCert,
+		secureRenegotiationSupported:     chm.SecureRenegotiationSupported,
+		secureRenegotiation:              chm.SecureRenegotiation,
+		extendedMasterSecret:             chm.Ems,
+		alpnProtocols:                    chm.AlpnProtocols,
+		scts:                             chm.Scts,
+
+		supportedVersions:       chm.SupportedVersions,
+		cookie:                  chm.Cookie,
+		keyShares:               privKS,
+		earlyData:               chm.EarlyData,
+		pskModes:                chm.PskModes,
+		pskIdentities:           PskIdentities(chm.PskIdentities).ToPrivate(),
+		pskBinders:              chm.PskBinders,
+		quicTransportParameters: chm.QuicTransportParameters,
+		encryptedClientHello:    chm.encryptedClientHello,
+
+		nextProtoNeg: chm.NextProtoNeg,
+	}
+	chm.cachedPrivateHello = dst
+	return dst
+}
+
 func (chm *PubClientHelloMsg) getPrivatePtr() *clientHelloMsg {
 	if chm == nil {
 		return nil
-	} else {
-		private := &clientHelloMsg{
-			original:                         chm.Raw,
-			vers:                             chm.Vers,
-			random:                           chm.Random,
-			sessionId:                        chm.SessionId,
-			cipherSuites:                     chm.CipherSuites,
-			compressionMethods:               chm.CompressionMethods,
-			serverName:                       chm.ServerName,
-			ocspStapling:                     chm.OcspStapling,
-			supportedCurves:                  chm.SupportedCurves,
-			supportedPoints:                  chm.SupportedPoints,
-			ticketSupported:                  chm.TicketSupported,
-			sessionTicket:                    chm.SessionTicket,
-			supportedSignatureAlgorithms:     chm.SupportedSignatureAlgorithms,
-			supportedSignatureAlgorithmsCert: chm.SupportedSignatureAlgorithmsCert,
-			secureRenegotiationSupported:     chm.SecureRenegotiationSupported,
-			secureRenegotiation:              chm.SecureRenegotiation,
-			extendedMasterSecret:             chm.Ems,
-			alpnProtocols:                    chm.AlpnProtocols,
-			scts:                             chm.Scts,
-
-			supportedVersions:       chm.SupportedVersions,
-			cookie:                  chm.Cookie,
-			keyShares:               KeyShares(chm.KeyShares).ToPrivate(),
-			earlyData:               chm.EarlyData,
-			pskModes:                chm.PskModes,
-			pskIdentities:           PskIdentities(chm.PskIdentities).ToPrivate(),
-			pskBinders:              chm.PskBinders,
-			quicTransportParameters: chm.QuicTransportParameters,
-			encryptedClientHello:    chm.encryptedClientHello,
-
-			nextProtoNeg: chm.NextProtoNeg,
-		}
-		chm.cachedPrivateHello = private
-		return private
 	}
+	return chm.copyToPrivate(&clientHelloMsg{}, nil)
 }
 
 func (chm *PubClientHelloMsg) getCachedPrivatePtr() *clientHelloMsg {

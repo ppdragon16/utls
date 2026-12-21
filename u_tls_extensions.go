@@ -968,8 +968,9 @@ const (
 
 // it is responsibility of user not to generate multiple grease extensions with same value
 type UtlsGREASEExtension struct {
-	Value uint16
-	Body  []byte // in Chrome first grease has empty body, second grease has a single zero byte
+	Value       uint16
+	defaultBody [1]byte // fits inside struct padding after Value; avoids []byte{0} alloc for second GREASE ext
+	Body        []byte  // in Chrome first grease has empty body, second grease has a single zero byte
 }
 
 func (e *UtlsGREASEExtension) writeToUConn(uc *UConn) error {
