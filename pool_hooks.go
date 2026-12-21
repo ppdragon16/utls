@@ -122,17 +122,18 @@ func PooledHashNew(h crypto.Hash) hash.Hash {
 	}
 }
 
-// PooledHashPut resets h and returns it to the appropriate pool based on
-// its Size() (32 = SHA-256, 48 = SHA-384). Unknown sizes are no-ops.
+// PooledHashPut resets h and returns it to the appropriate pool when its
+// Size() and BlockSize() match SHA-256 (32/64) or SHA-384 (48/128). Other
+// hashes are ignored so callers cannot poison the TLS 1.3 hash pools.
 func PooledHashPut(h hash.Hash) {
 	if h == nil {
 		return
 	}
-	switch h.Size() {
-	case 32:
+	switch {
+	case h.Size() == 32 && h.BlockSize() == 64:
 		h.Reset()
 		sha256HashPool.Put(h)
-	case 48:
+	case h.Size() == 48 && h.BlockSize() == 128:
 		h.Reset()
 		sha384HashPool.Put(h)
 	}

@@ -660,6 +660,9 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		return fmt.Errorf("extension satisfying EncryptedClientHelloExtension not present")
 	}
 	oldExt := uconn.Extensions[echExtIdx]
+	defer func() {
+		uconn.Extensions[echExtIdx] = oldExt
+	}()
 
 	uconn.Extensions[echExtIdx] = &GenericExtension{
 		Id:   extensionEncryptedClientHello,
@@ -689,7 +692,6 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		return err
 	}
 
-	uconn.Extensions[echExtIdx] = oldExt
 	return nil
 
 }

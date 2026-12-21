@@ -31,18 +31,18 @@ func TestCertCache(t *testing.T) {
 		t.Fatal("newCert returned a unique reference for a duplicate certificate")
 	}
 
-	// newCert only interns the certificate; it does not take a reference.
-	// References are taken via certHandles.add.
+	// newCert atomically takes a reference under the shard lock so concurrent
+	// eviction cannot drop the entry before the caller attaches a handle.
 	if entry, ok := cc.Load(string(p.Bytes)); !ok {
 		t.Fatal("cache does not contain expected entry")
-	} else if refs := entry.(*cacheEntry).refs.Load(); refs != 0 {
-		t.Fatalf("unexpected number of references before add: got %d, want 0", refs)
+	} else if refs := entry.(*cacheEntry).refs.Load(); refs != 2 {
+		t.Fatalf("unexpected number of references after two newCert calls: got %d, want 2", refs)
 	}
 
 	handlesA := cc.newCertHandles()
-	handlesA.add(certA)
+	handlesA.addOwned(certA)
 	handlesB := cc.newCertHandles()
-	handlesB.add(certB)
+	handlesB.addOwned(certB)
 
 	timeoutRefCheck := func(t *testing.T, key string, count int64) {
 		t.Helper()
@@ -88,7 +88,7 @@ func TestCertCacheFinalizerReleases(t *testing.T) {
 	}
 
 	handles := cc.newCertHandles()
-	handles.add(cert)
+	handles.addOwned(cert)
 
 	// Drop the only reference; the batch finalizer must decrement the refcount
 	// and evict the entry once it runs.
@@ -139,11 +139,19 @@ func TestCertCacheEvictCompareAndDelete(t *testing.T) {
 	newEntry.refs.Store(1)
 	cc.Store(string(p.Bytes), newEntry)
 
-	// Evicting the stale entry must not remove the replacement entry.
+	// Evicting the stale entry (refs=0) must not remove the replacement entry.
+	oldEntry.refs.Store(0)
 	cc.evict(oldEntry)
 	got, ok := cc.Load(string(p.Bytes))
 	if !ok || got.(*cacheEntry) != newEntry {
 		t.Fatal("evicting stale cacheEntry deleted replacement entry")
+	}
+
+	// Evicting an active entry whose refcount is > 0 must be a no-op.
+	cc.evict(newEntry)
+	got, ok = cc.Load(string(p.Bytes))
+	if !ok || got.(*cacheEntry) != newEntry {
+		t.Fatal("evict deleted live cacheEntry with refs > 0")
 	}
 }
 
@@ -158,7 +166,7 @@ func TestCertCacheHitZeroAllocs(t *testing.T) {
 		t.Fatalf("newCert: %v", err)
 	}
 	h := cc.newCertHandles()
-	h.add(entry)
+	h.addOwned(entry)
 	defer h.release()
 
 	if allocs := testing.AllocsPerRun(100, func() {
@@ -166,6 +174,7 @@ func TestCertCacheHitZeroAllocs(t *testing.T) {
 		if err != nil || got != entry {
 			t.Fatalf("unexpected hit result: %v, %v", got, err)
 		}
+		got.refs.Add(-1)
 	}); allocs != 0 {
 		t.Errorf("certCache.newCert hit allocs = %.1f, want 0", allocs)
 	}
@@ -193,7 +202,7 @@ func BenchmarkCertCache(b *testing.B) {
 						b.Fatal(err)
 					}
 					handles[j] = cc.newCertHandles()
-					handles[j].add(cert)
+					handles[j].addOwned(cert)
 				}
 				for j := 0; j < extra+1; j++ {
 					handles[j].release()

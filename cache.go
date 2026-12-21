@@ -116,6 +116,11 @@ func (cc *certCache) newCertHandles() *certHandles {
 	return h
 }
 
+// addOwned records an entry whose reference was already taken by newCert.
+func (h *certHandles) addOwned(e *cacheEntry) {
+	h.entries = append(h.entries, e)
+}
+
 // add takes a reference on e and records it for release.
 func (h *certHandles) add(e *cacheEntry) {
 	e.refs.Add(1)
@@ -140,12 +145,13 @@ func (h *certHandles) release() {
 }
 
 // evict removes a cacheEntry from the cache only if it is still the active
-// entry for its DER key.
+// entry for its DER key and its refcount is still zero (guarding against a
+// concurrent newCert hit taking a new reference before evict acquires s.mu).
 func (cc *certCache) evict(e *cacheEntry) {
 	der := e.cert.Raw
 	s := &cc.shards[certCacheShardIdxBytes(der)]
 	s.mu.Lock()
-	if s.entries[string(der)] == e {
+	if e.refs.Load() == 0 && s.entries[string(der)] == e {
 		delete(s.entries, string(der))
 	}
 	s.mu.Unlock()
@@ -153,18 +159,20 @@ func (cc *certCache) evict(e *cacheEntry) {
 
 // newCert returns a x509.Certificate parsed from der, interned in the cache. If
 // there is already a copy of the certificate in the cache, the cached copy is
-// returned. The returned cacheEntry does NOT take a reference by itself; the
-// caller must call certHandles.add on it to take (and later release) the
-// reference. The parsed certificate is accessed via entry.cert and must not be
-// mutated.
+// returned. newCert atomically takes a reference while holding the shard lock
+// (closing any race with concurrent eviction); the caller must pass the
+// returned entry to certHandles.addOwned to release it later. The parsed
+// certificate is accessed via entry.cert and must not be mutated.
 func (cc *certCache) newCert(der []byte) (*cacheEntry, error) {
 	s := &cc.shards[certCacheShardIdxBytes(der)]
 	s.mu.RLock()
 	entry := s.entries[string(der)]
-	s.mu.RUnlock()
 	if entry != nil {
+		entry.refs.Add(1)
+		s.mu.RUnlock()
 		return entry, nil
 	}
+	s.mu.RUnlock()
 
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
@@ -172,11 +180,13 @@ func (cc *certCache) newCert(der []byte) (*cacheEntry, error) {
 	}
 
 	entry = &cacheEntry{cert: cert}
+	entry.refs.Store(1)
 	s.mu.Lock()
 	if s.entries == nil {
 		s.entries = make(map[string]*cacheEntry)
 	}
 	if existing := s.entries[string(der)]; existing != nil {
+		existing.refs.Add(1)
 		s.mu.Unlock()
 		return existing, nil
 	}

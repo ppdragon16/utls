@@ -229,7 +229,7 @@ func ParseSessionState(data []byte) (*SessionState, error) {
 		if ss.activeCertHandles == nil {
 			ss.activeCertHandles = globalCertCache.newCertHandles()
 		}
-		ss.activeCertHandles.add(c)
+		ss.activeCertHandles.addOwned(c)
 		ss.peerCertificates = append(ss.peerCertificates, c.cert)
 	}
 	ss.ocspResponse = cert.OCSPStaple
@@ -260,7 +260,7 @@ func ParseSessionState(data []byte) (*SessionState, error) {
 			if ss.activeCertHandles == nil {
 				ss.activeCertHandles = globalCertCache.newCertHandles()
 			}
-			ss.activeCertHandles.add(c)
+			ss.activeCertHandles.addOwned(c)
 			chain = append(chain, c.cert)
 		}
 		ss.verifiedChains = append(ss.verifiedChains, chain)

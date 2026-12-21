@@ -1,6 +1,9 @@
 package tls13
 
-import "crypto"
+import (
+	"bytes"
+	"crypto"
+)
 
 func NewEarlySecretFromSecret(hash crypto.Hash, secret []byte) *EarlySecret {
 	return &EarlySecret{
@@ -10,10 +13,13 @@ func NewEarlySecretFromSecret(hash crypto.Hash, secret []byte) *EarlySecret {
 }
 
 func (s *EarlySecret) Secret() []byte {
-	if s != nil {
-		return s.secret
+	if s == nil {
+		return nil
 	}
-	return nil
+	if s.derived != nil {
+		return bytes.Clone(s.secret)
+	}
+	return s.secret
 }
 
 func NewMasterSecretFromSecret(hash crypto.Hash, secret []byte) *MasterSecret {

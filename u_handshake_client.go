@@ -144,6 +144,11 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		return nil, fmt.Errorf("unsupported algorithm (%d)", m.algorithm)
 	}
 
+	if m.uncompressedLength > maxHandshakeCertificateMsg {
+		c.sendAlert(alertBadCertificate)
+		return nil, fmt.Errorf("uncompressed certificate length (%d) exceeds maximum (%d)", m.uncompressedLength, maxHandshakeCertificateMsg)
+	}
+
 	rawMsg := make([]byte, m.uncompressedLength+4) // +4 for message type and uint24 length field
 	rawMsg[0] = typeCertificate
 	rawMsg[1] = uint8(m.uncompressedLength >> 16)
@@ -161,6 +166,16 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		}
 		c.sendAlert(alertBadCertificate)
 		return nil, err
+	}
+	// Verify the decompressed stream ends right at uncompressedLength (RFC 8879 §4)
+	// and drive trailing checksum verification (e.g., zlib Adler-32).
+	var extra [1]byte
+	if extraN, extraErr := decompressed.Read(extra[:]); extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
+		c.sendAlert(alertBadCertificate)
+		if extraN > 0 {
+			return nil, fmt.Errorf("decompressed len exceeds specified len (%d)", m.uncompressedLength)
+		}
+		return nil, extraErr
 	}
 	certMsg := new(certificateMsgTLS13)
 	if !certMsg.unmarshal(rawMsg) {
@@ -480,8 +495,9 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		session = c.HandshakeState.Session
 
 		if c.HandshakeState.State13.EarlySecret != nil && session != nil {
-			cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
-			earlySecret = tls13.NewEarlySecretFromSecret(cipherSuite.hash, c.HandshakeState.State13.EarlySecret)
+			if cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite); cipherSuite != nil {
+				earlySecret = tls13.NewEarlySecretFromSecret(cipherSuite.hash, c.HandshakeState.State13.EarlySecret)
+			}
 		}
 
 		binderKey = c.HandshakeState.State13.BinderKey
@@ -596,12 +612,13 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 			ctx:           ctx,
 		}
 		if session != nil && session.cipherSuite != 0 {
-			hh := cipherSuiteTLS13ByID(session.cipherSuite).hash
-			if c.HandshakeState.State13.EarlySecret != nil {
-				hs13.earlySecret = tls13.NewEarlySecretFromSecret(hh, c.HandshakeState.State13.EarlySecret)
-			}
-			if c.HandshakeState.MasterSecret != nil {
-				hs13.masterSecret = tls13.NewMasterSecretFromSecret(hh, c.HandshakeState.MasterSecret)
+			if suite := cipherSuiteTLS13ByID(session.cipherSuite); suite != nil {
+				if c.HandshakeState.State13.EarlySecret != nil {
+					hs13.earlySecret = tls13.NewEarlySecretFromSecret(suite.hash, c.HandshakeState.State13.EarlySecret)
+				}
+				if c.HandshakeState.MasterSecret != nil {
+					hs13.masterSecret = tls13.NewMasterSecretFromSecret(suite.hash, c.HandshakeState.MasterSecret)
+				}
 			}
 		}
 		if !sessionIsLocked {

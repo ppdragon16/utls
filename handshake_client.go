@@ -1133,7 +1133,7 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			c.sendAlert(alertBadCertificate)
 			return errors.New("tls: failed to parse certificate from server: " + err.Error())
 		}
-		handles.add(cert)
+		handles.addOwned(cert)
 		if cert.cert.PublicKeyAlgorithm == x509.RSA {
 			n := cert.cert.PublicKey.(*rsa.PublicKey).N.BitLen()
 			if max, ok := checkKeySize(n); !ok {
