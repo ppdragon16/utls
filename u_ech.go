@@ -308,15 +308,20 @@ func (*UnimplementedECHExtension) mustEmbedUnimplementedECHExtension() {
 	panic("mustEmbedUnimplementedECHExtension() is not implemented")
 }
 
+var (
+	boringGREASEECHCipherSuites = []HPKESymmetricCipherSuite{
+		{
+			KdfId:  dicttls.HKDF_SHA256,
+			AeadId: dicttls.AEAD_AES_128_GCM,
+		},
+	}[:1:1]
+	boringGREASEECHPayloadLens = []uint16{128, 160, 192, 224}[:4:4] // +16: 144, 176, 208, 240
+)
+
 // BoringGREASEECH returns a GREASE scheme BoringSSL uses by default.
 func BoringGREASEECH() *GREASEEncryptedClientHelloExtension {
 	return &GREASEEncryptedClientHelloExtension{
-		CandidateCipherSuites: []HPKESymmetricCipherSuite{
-			{
-				KdfId:  dicttls.HKDF_SHA256,
-				AeadId: dicttls.AEAD_AES_128_GCM,
-			},
-		},
-		CandidatePayloadLens: []uint16{128, 160, 192, 224}, // +16: 144, 176, 208, 240
+		CandidateCipherSuites: boringGREASEECHCipherSuites,
+		CandidatePayloadLens:  boringGREASEECHPayloadLens,
 	}
 }

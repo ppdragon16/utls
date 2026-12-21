@@ -33,6 +33,26 @@ func (c *cipherSuiteTLS13) trafficKey(trafficSecret []byte) (key, iv []byte) {
 	return key, iv
 }
 
+// newAEAD derives the TLS 1.3 traffic key and IV onto the stack, constructs the
+// AEAD directly, and scrubs the stack key material before returning.
+func (c *cipherSuiteTLS13) newAEAD(trafficSecret []byte) aead {
+	var keyIV [32 + aeadNonceLength]byte
+	key := keyIV[:c.keyLen:c.keyLen]
+	iv := keyIV[c.keyLen : c.keyLen+aeadNonceLength : c.keyLen+aeadNonceLength]
+	hkdf.ExpandTLS13TrafficKeys(c.hash, trafficSecret, key, iv)
+	var ret aead
+	switch c.id {
+	case TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384:
+		ret = aeadAESGCMTLS13(key, iv)
+	case TLS_CHACHA20_POLY1305_SHA256:
+		ret = aeadChaCha20Poly1305(key, iv)
+	default:
+		ret = c.aead(key, iv)
+	}
+	clear(keyIV[:c.keyLen+aeadNonceLength])
+	return ret
+}
+
 // finishedHash generates the Finished verify_data or PskBinderEntry according
 // to RFC 8446, Section 4.4.4. See sections 4.4 and 4.2.11.2 for the baseKey
 // selection.

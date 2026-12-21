@@ -2750,7 +2750,7 @@ func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
 func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 	var err error
 
-	err = uconn.SetTLSVers(p.TLSVersMin, p.TLSVersMax, p.Extensions)
+	err = uconn.setTLSVers(p.TLSVersMin, p.TLSVersMax, p.Extensions, false)
 	if err != nil {
 		return err
 	}
@@ -2760,7 +2760,8 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 		return err
 	}
 	uconn.HandshakeState.Hello = hello
-	uconn.HandshakeState.State13.KeyShareKeys = &KeySharePrivateKeys{}
+	uconn.keyShareKeysVal = KeySharePrivateKeys{}
+	uconn.HandshakeState.State13.KeyShareKeys = &uconn.keyShareKeysVal
 	uconn.echCtx = ech
 
 	if len(hello.CompressionMethods) == 0 {

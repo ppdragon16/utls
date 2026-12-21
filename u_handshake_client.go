@@ -605,11 +605,26 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	// struct round-trips through toPrivate13/toPublic13.
 	c.HandshakeState.ServerHello = serverHello.getPublicPtr()
 	if c.vers == VersionTLS13 {
+		var ksPrivate keySharePrivateKeys
+		var ksPtr *keySharePrivateKeys
+		existingKS := c.HandshakeState.State13.KeyShareKeys
+		if existingKS != nil {
+			ksPrivate = keySharePrivateKeys{
+				curveID:    existingKS.CurveID,
+				ecdhe:      existingKS.Ecdhe,
+				mlkem:      existingKS.Mlkem,
+				mlkemEcdhe: existingKS.MlkemEcdhe,
+			}
+			ksPtr = &ksPrivate
+		} else if c.HandshakeState.State13.EcdheKey != nil {
+			ksPrivate.ecdhe = c.HandshakeState.State13.EcdheKey
+			ksPtr = &ksPrivate
+		}
 		hs13 := clientHandshakeStateTLS13{
 			c:             c.HandshakeState.C,
 			serverHello:   serverHello,
 			hello:         hello,
-			keyShareKeys:  c.HandshakeState.State13.private13KeyShareKeys(),
+			keyShareKeys:  ksPtr,
 			session:       c.HandshakeState.Session,
 			binderKey:     c.HandshakeState.State13.BinderKey,
 			certReq:       c.HandshakeState.State13.CertReq.toPrivate(),
@@ -645,8 +660,22 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		}
 		c.HandshakeState.Session = hs13.session
 		c.HandshakeState.MasterSecret = hs13.masterSecret.Secret()
+		var outKS *KeySharePrivateKeys
+		if hs13.keyShareKeys != nil {
+			if existingKS != nil {
+				*existingKS = KeySharePrivateKeys{
+					CurveID:    hs13.keyShareKeys.curveID,
+					Ecdhe:      hs13.keyShareKeys.ecdhe,
+					Mlkem:      hs13.keyShareKeys.mlkem,
+					MlkemEcdhe: hs13.keyShareKeys.mlkemEcdhe,
+				}
+				outKS = existingKS
+			} else {
+				outKS = hs13.keyShareKeys.ToPublic()
+			}
+		}
 		c.HandshakeState.State13 = TLS13OnlyState{
-			KeyShareKeys:  hs13.keyShareKeys.ToPublic(),
+			KeyShareKeys:  outKS,
 			EarlySecret:   hs13.earlySecret.Secret(),
 			BinderKey:     hs13.binderKey,
 			CertReq:       hs13.certReq.toPublic(),

@@ -66,6 +66,11 @@ type UConn struct {
 	rawHelloBuf []byte
 	inHandshake bool
 	helloClosed bool
+
+	// Embedded backing storage for 1:1 per-UConn structs to avoid separate heap allocations.
+	helloVal        PubClientHelloMsg
+	sessionCtrlVal  sessionController
+	keyShareKeysVal KeySharePrivateKeys
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -79,14 +84,21 @@ func newUClient(conn net.Conn, config *Config, clientHelloID ClientHelloID, with
 		config = &Config{}
 	}
 	tlsConn := newTLSConn(conn, config, true, withRawInput)
-	handshakeState := PubClientHandshakeState{C: tlsConn, Hello: &PubClientHelloMsg{}}
-	uconn := UConn{Conn: tlsConn, ClientHelloID: clientHelloID, HandshakeState: handshakeState}
-	uconn.HandshakeState.uconn = &uconn
+	uconn := &UConn{
+		Conn:          tlsConn,
+		ClientHelloID: clientHelloID,
+	}
+	uconn.HandshakeState = PubClientHandshakeState{
+		C:     tlsConn,
+		Hello: &uconn.helloVal,
+		uconn: uconn,
+	}
 	uconn.handshakeFn = uconn.clientHandshake
-	uconn.sessionController = newSessionController(&uconn)
+	uconn.sessionCtrlVal.uconnRef = uconn
+	uconn.sessionController = &uconn.sessionCtrlVal
 	uconn.utls.sessionController = uconn.sessionController
 	uconn.skipResumptionOnNilExtension = config.PreferSkipResumptionOnNilExtension || clientHelloID.Client != helloCustom
-	return &uconn
+	return uconn
 }
 
 // BuildHandshakeState behavior varies based on ClientHelloID and
@@ -934,6 +946,10 @@ func (uconn *UConn) GetOutKeystream(length int) ([]byte, error) {
 // Error is only returned if things are in clearly undesirable state
 // to help user fix them.
 func (uconn *UConn) SetTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []TLSExtension) error {
+	return uconn.setTLSVers(minTLSVers, maxTLSVers, specExtensions, true)
+}
+
+func (uconn *UConn) setTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []TLSExtension, setHelloVersions bool) error {
 	if minTLSVers == 0 && maxTLSVers == 0 {
 		// if version is not set explicitly in the ClientHelloSpec, check the SupportedVersions extension
 		supportedVersionsExtensionsPresent := 0
@@ -985,7 +1001,9 @@ func (uconn *UConn) SetTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []T
 		return fmt.Errorf("uTLS does not support 0x%X as max version", maxTLSVers)
 	}
 
-	uconn.HandshakeState.Hello.SupportedVersions = makeSupportedVersions(minTLSVers, maxTLSVers)
+	if setHelloVersions {
+		uconn.HandshakeState.Hello.SupportedVersions = makeSupportedVersions(minTLSVers, maxTLSVers)
+	}
 	if uconn.config.EncryptedClientHelloConfigList == nil {
 		uconn.config.MinVersion = minTLSVers
 		uconn.config.MaxVersion = maxTLSVers
