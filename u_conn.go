@@ -206,7 +206,7 @@ func (uconn *UConn) uLoadSession() error {
 	case shouldSetPsk:
 		uconn.sessionController.setPskToUConn()
 	case shouldLoad:
-		hello := uconn.HandshakeState.Hello.getPrivatePtr()
+		hello := uconn.HandshakeState.Hello.copyToPrivate(&uconn.privateHelloVal, uconn.privateKeySharesVal[:])
 		uconn.sessionController.utlsAboutToLoadSession()
 		session, earlySecret, binderKey, err := uconn.loadSession(hello)
 		if session == nil || err != nil {
@@ -637,6 +637,12 @@ func (uconn *UConn) extensionsList() []uint16 {
 		}
 	}()
 	for _, ext := range uconn.Extensions {
+		if _, ok := ext.(EncryptedClientHelloExtension); ok {
+			// Avoid triggering GREASEEncryptedClientHelloExtension.init()
+			// (crypto/rand + heap alloc) when only its wire ID is needed.
+			outerExts = append(outerExts, extensionEncryptedClientHello)
+			continue
+		}
 		extLen := ext.Len()
 		if extLen < 2 {
 			outerExts = append(outerExts, 0)
@@ -671,6 +677,7 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 	if err != nil {
 		return err
 	}
+	ech.encodedInner = encodedInner
 
 	encryptedLen := len(encodedInner) + 16
 	payloadPlaceholder := hkdf.GetBufOrMake(encryptedLen)

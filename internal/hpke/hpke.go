@@ -106,7 +106,17 @@ func (dh *dhKEM) Encap(pubRecipient *ecdh.PublicKey) (sharedSecret []byte, encap
 	encPubEph := privEph.PublicKey().Bytes()
 
 	encPubRecip := pubRecipient.Bytes()
-	kemContext := append(encPubEph, encPubRecip...)
+	var kemBuf [64]byte
+	var kemContext []byte
+	if len(encPubEph)+len(encPubRecip) <= len(kemBuf) {
+		n := copy(kemBuf[:], encPubEph)
+		n += copy(kemBuf[n:], encPubRecip)
+		kemContext = kemBuf[:n]
+	} else {
+		kemContext = make([]byte, 0, len(encPubEph)+len(encPubRecip))
+		kemContext = append(kemContext, encPubEph...)
+		kemContext = append(kemContext, encPubRecip...)
+	}
 
 	return dh.ExtractAndExpand(dhVal, kemContext), encPubEph, nil
 }
@@ -120,7 +130,18 @@ func (dh *dhKEM) Decap(encPubEph []byte, secRecipient *ecdh.PrivateKey) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	kemContext := append(encPubEph, secRecipient.PublicKey().Bytes()...)
+	encPubRecip := secRecipient.PublicKey().Bytes()
+	var kemBuf [64]byte
+	var kemContext []byte
+	if len(encPubEph)+len(encPubRecip) <= len(kemBuf) {
+		n := copy(kemBuf[:], encPubEph)
+		n += copy(kemBuf[n:], encPubRecip)
+		kemContext = kemBuf[:n]
+	} else {
+		kemContext = make([]byte, 0, len(encPubEph)+len(encPubRecip))
+		kemContext = append(kemContext, encPubEph...)
+		kemContext = append(kemContext, encPubRecip...)
+	}
 
 	return dh.ExtractAndExpand(dhVal, kemContext), nil
 }
@@ -199,8 +220,19 @@ func newContext(sharedSecret []byte, kemID, kdfID, aeadID uint16, info []byte) (
 
 	pskIDHash := kdf.LabeledExtract(sid, nil, "psk_id_hash", nil)
 	infoHash := kdf.LabeledExtract(sid, nil, "info_hash", info)
-	ksContext := append([]byte{0}, pskIDHash...)
-	ksContext = append(ksContext, infoHash...)
+	var ksBuf [65]byte
+	var ksContext []byte
+	if 1+len(pskIDHash)+len(infoHash) <= len(ksBuf) {
+		ksBuf[0] = 0
+		n := 1 + copy(ksBuf[1:], pskIDHash)
+		n += copy(ksBuf[n:], infoHash)
+		ksContext = ksBuf[:n]
+	} else {
+		ksContext = make([]byte, 0, 1+len(pskIDHash)+len(infoHash))
+		ksContext = append(ksContext, 0)
+		ksContext = append(ksContext, pskIDHash...)
+		ksContext = append(ksContext, infoHash...)
+	}
 
 	secret := kdf.LabeledExtract(sid, sharedSecret, "secret", nil)
 
