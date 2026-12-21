@@ -2839,7 +2839,13 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 	uconn.HandshakeState.State13.KeyShareKeys = &uconn.keyShareKeysVal
 	uconn.echCtx = ech
 
-	if len(hello.CompressionMethods) == 0 {
+	if len(p.CompressionMethods) > 0 {
+		if ownSlices {
+			hello.CompressionMethods = p.CompressionMethods
+		} else {
+			hello.CompressionMethods = append([]byte(nil), p.CompressionMethods...)
+		}
+	} else if len(hello.CompressionMethods) == 0 {
 		hello.defaultBytes[0] = compressionNone
 		hello.CompressionMethods = hello.defaultBytes[0:1:1]
 	}
@@ -2971,6 +2977,10 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 						// only do this once for the first non-grease curve
 						uconn.HandshakeState.State13.KeyShareKeys.Ecdhe = ecdheKey
 						preferredCurveIsSet = true
+					} else {
+						uconn.HandshakeState.State13.KeyShareKeys.extraEcdhe = append(
+							uconn.HandshakeState.State13.KeyShareKeys.extraEcdhe, ecdheKey,
+						)
 					}
 				}
 			}

@@ -985,6 +985,7 @@ func (kpk *kemPrivateKey) ToPublic() *KemPrivateKey {
 type KeySharePrivateKeys struct {
 	CurveID    CurveID
 	Ecdhe      *ecdh.PrivateKey
+	extraEcdhe []*ecdh.PrivateKey
 	Mlkem      *mlkem.DecapsulationKey768
 	MlkemEcdhe *ecdh.PrivateKey
 }
@@ -996,6 +997,7 @@ func (ksp *KeySharePrivateKeys) ToPrivate() *keySharePrivateKeys {
 	return &keySharePrivateKeys{
 		curveID:    ksp.CurveID,
 		ecdhe:      ksp.Ecdhe,
+		extraEcdhe: ksp.extraEcdhe,
 		mlkem:      ksp.Mlkem,
 		mlkemEcdhe: ksp.MlkemEcdhe,
 	}
@@ -1008,6 +1010,7 @@ func (ksp *keySharePrivateKeys) ToPublic() *KeySharePrivateKeys {
 	return &KeySharePrivateKeys{
 		CurveID:    ksp.curveID,
 		Ecdhe:      ksp.ecdhe,
+		extraEcdhe: ksp.extraEcdhe,
 		Mlkem:      ksp.mlkem,
 		MlkemEcdhe: ksp.mlkemEcdhe,
 	}

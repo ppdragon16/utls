@@ -38,12 +38,12 @@ type bytesDetachBuf struct {
 	bytes.Buffer
 }
 
-// Detach extracts the unread bytes. For bytes.Buffer the backing array
-// cannot be truly detached; the returned slice and the buffer share the
-// array, but the buffer is Reset so new writes will reallocate.
+// Detach extracts the unread bytes and releases the buffer's reference to the
+// backing array so subsequent writes allocate fresh storage instead of
+// overwriting the returned slice.
 func (b *bytesDetachBuf) Detach() []byte {
 	data := b.Bytes()
-	b.Reset()
+	b.Buffer = bytes.Buffer{}
 	return data
 }
 

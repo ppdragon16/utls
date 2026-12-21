@@ -1813,7 +1813,9 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 		stop := context.AfterFunc(ctx, func() {
 			defer wg.Done()
 			// Close the connection, discarding the error
-			_ = c.conn.Close()
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
 			ctxErr = ctx.Err()
 		})
 		defer func() {

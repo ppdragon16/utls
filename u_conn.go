@@ -196,7 +196,7 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 }
 
 func (uconn *UConn) uLoadSession() error {
-	if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil {
+	if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
 		return nil
 	}
 	switch uconn.sessionController.shouldLoadSession() {
@@ -383,7 +383,9 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 		stop := context.AfterFunc(ctx, func() {
 			defer wg.Done()
 			// Close the connection, discarding the error
-			_ = c.conn.Close()
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
 			ctxErr = ctx.Err()
 		})
 		defer func() {
@@ -430,6 +432,7 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
 		c.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = nil
 		c.HandshakeState.State13.KeyShareKeys.Ecdhe = nil
+		c.HandshakeState.State13.KeyShareKeys.extraEcdhe = nil
 	}
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
@@ -784,6 +787,15 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 	if hello == nil {
 		return errors.New("utls: nil HandshakeState.Hello")
 	}
+	if len(hello.SessionId) > 255 {
+		return errors.New("utls: SessionId length exceeds 255 bytes")
+	}
+	if len(hello.CipherSuites) > 0x7fff {
+		return errors.New("utls: CipherSuites length exceeds 65535 bytes")
+	}
+	if len(hello.CompressionMethods) > 255 {
+		return errors.New("utls: CompressionMethods length exceeds 255 bytes")
+	}
 	headerLength := 2 + 32 + 1 + len(hello.SessionId) +
 		2 + len(hello.CipherSuites)*2 +
 		1 + len(hello.CompressionMethods)
@@ -802,6 +814,9 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 		if pe, ok := ext.(*UtlsPaddingExtension); !ok {
 			// If not padding - just add length of extension to total length
 			l := ext.Len()
+			if l < 0 {
+				return errors.New("utls: extension returned negative length")
+			}
 			extLens[i] = l
 			extensionsLen += l
 		} else {
@@ -819,13 +834,23 @@ func (uconn *UConn) MarshalClientHelloNoECH() error {
 		// determine padding extension presence and length
 		paddingExt.Update(headerLength + 4 + extensionsLen + 2)
 		l := paddingExt.Len()
+		if l < 0 {
+			return errors.New("utls: padding extension returned negative length")
+		}
 		extLens[paddingIdx] = l
 		extensionsLen += l
+	}
+
+	if extensionsLen > 0xffff {
+		return errors.New("utls: extensions length exceeds 65535 bytes")
 	}
 
 	helloLen := headerLength
 	if len(uconn.Extensions) > 0 {
 		helloLen += 2 + extensionsLen // 2 bytes for extensions' length
+	}
+	if helloLen > 0xffffff {
+		return errors.New("utls: ClientHello length exceeds maximum handshake message size")
 	}
 
 	uconn.releaseRawHelloBuf()

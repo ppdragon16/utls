@@ -274,21 +274,22 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// The first ClientHello gets double-hashed into the transcript upon a
 	// HelloRetryRequest. (The idea is that the server might offload transcript
 	// storage to the client in the cookie.) See RFC 8446, Section 4.4.1.
-	chHash := hs.transcript.Sum(nil)
+	outerCHHash := hs.transcript.Sum(nil)
 	hs.transcript.Reset()
-	hs.transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(chHash))})
-	hs.transcript.Write(chHash)
+	hs.transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(outerCHHash))})
+	hs.transcript.Write(outerCHHash)
 	if err := transcriptMsg(hs.serverHello, hs.transcript); err != nil {
 		return err
 	}
 
 	var isInnerHello bool
+	var innerCHHash []byte
 	hello := hs.hello
 	if hs.echContext != nil {
-		chHash = hs.echContext.innerTranscript.Sum(nil)
+		innerCHHash = hs.echContext.innerTranscript.Sum(nil)
 		hs.echContext.innerTranscript.Reset()
-		hs.echContext.innerTranscript.Write([]byte{typeMessageHash, 0, 0, uint8(len(chHash))})
-		hs.echContext.innerTranscript.Write(chHash)
+		hs.echContext.innerTranscript.Write([]byte{typeMessageHash, 0, 0, uint8(len(innerCHHash))})
+		hs.echContext.innerTranscript.Write(innerCHHash)
 
 		if hs.serverHello.encryptedClientHello != nil {
 			if len(hs.serverHello.encryptedClientHello) != 8 {
@@ -396,6 +397,10 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 
 			transcript := PooledHashNew(hs.suite.hash)
 			defer PooledHashPut(transcript)
+			chHash := outerCHHash
+			if isInnerHello {
+				chHash = innerCHHash
+			}
 			transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(chHash))})
 			transcript.Write(chHash)
 			if err := transcriptMsg(hs.serverHello, transcript); err != nil {
@@ -420,11 +425,6 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// and utlsExtensionPadding are supposed to change
 	if hs.uconn != nil {
 		if hs.uconn.ClientHelloID != HelloGolang {
-			if len(hello.pskIdentities) > 0 {
-				// TODO: wait for someone who cares about PSK to implement
-				return errors.New("uTLS does not support reprocessing of PSK key triggered by HelloRetryRequest")
-			}
-
 			keyShareExtFound := false
 			for _, ext := range hs.uconn.Extensions {
 				// new ks seems to be generated either way
@@ -655,6 +655,13 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 			return c.sendAlert(alertInternalError)
 		}
 		privKey = hs.keyShareKeys.mlkemEcdhe
+	} else if wantCurve, ok := curveForCurveID(hs.serverHello.serverShare.group); ok && (privKey == nil || privKey.Curve() != wantCurve) {
+		for _, k := range hs.keyShareKeys.extraEcdhe {
+			if k != nil && k.Curve() == wantCurve {
+				privKey = k
+				break
+			}
+		}
 	}
 	if privKey == nil {
 		return c.sendAlert(alertInternalError)

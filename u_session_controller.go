@@ -204,7 +204,9 @@ func (s *sessionController) setPskToUConn() {
 		s.uconnRef.HandshakeState.Hello.PskIdentities = pskCommon.Identities
 		s.uconnRef.HandshakeState.Hello.PskBinders = pskCommon.Binders
 	} else if s.state == PskExtAllSet {
-		uAssert(s.uconnRef.HandshakeState.Session == pskCommon.Session && sliceEq(s.uconnRef.HandshakeState.State13.EarlySecret, pskCommon.EarlySecret) &&
+		uAssert(s.uconnRef.HandshakeState.Session == pskCommon.Session &&
+			sliceEq(s.uconnRef.HandshakeState.State13.EarlySecret, pskCommon.EarlySecret) &&
+			len(pskCommon.Identities) == len(s.uconnRef.HandshakeState.Hello.PskIdentities) &&
 			allTrue(s.uconnRef.HandshakeState.Hello.PskIdentities, func(i int, psk *PskIdentity) bool {
 				return pskCommon.Identities[i].ObfuscatedTicketAge == psk.ObfuscatedTicketAge && sliceEq(pskCommon.Identities[i].Label, psk.Label)
 			}), "tls: setPskToUConn failed: only binders are allowed to change on state `PskAllSet`")

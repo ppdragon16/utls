@@ -77,6 +77,7 @@ func (c *cipherSuiteTLS13) exportKeyingMaterialFromSecret(expMasterSecret *tls13
 type keySharePrivateKeys struct {
 	curveID    CurveID
 	ecdhe      *ecdh.PrivateKey
+	extraEcdhe []*ecdh.PrivateKey
 	mlkem      *mlkem.DecapsulationKey768
 	mlkemEcdhe *ecdh.PrivateKey // [uTLS] seperate ecdhe key for pq keyshare in line with Chrome, instead of reusing ecdhe key like stdlib
 }

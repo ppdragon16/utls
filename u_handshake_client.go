@@ -517,7 +517,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	if session != nil {
+	if session != nil && c.config.ClientSessionCache != nil {
 		defer func() {
 			// If we got a handshake failure when resuming a session, throw away
 			// the session ticket. See RFC 5077, Section 3.2.
@@ -538,8 +538,12 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		ech.innerHello = hello.clone()
 
 		// Overwrite the server name in the outer hello with the public facing
-		// name.
+		// name, and strip inner PSK / early_data from the outer hello per
+		// RFC 9849 §6.1.
 		hello.serverName = string(ech.config.PublicName)
+		hello.pskIdentities = nil
+		hello.pskBinders = nil
+		hello.earlyData = false
 		// Generate a new random for the outer hello.
 		hello.random = make([]byte, 32)
 		_, err = io.ReadFull(c.config.rand(), hello.random)
@@ -612,6 +616,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 			ksPrivate = keySharePrivateKeys{
 				curveID:    existingKS.CurveID,
 				ecdhe:      existingKS.Ecdhe,
+				extraEcdhe: existingKS.extraEcdhe,
 				mlkem:      existingKS.Mlkem,
 				mlkemEcdhe: existingKS.MlkemEcdhe,
 			}
@@ -666,6 +671,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 				*existingKS = KeySharePrivateKeys{
 					CurveID:    hs13.keyShareKeys.curveID,
 					Ecdhe:      hs13.keyShareKeys.ecdhe,
+					extraEcdhe: hs13.keyShareKeys.extraEcdhe,
 					Mlkem:      hs13.keyShareKeys.mlkem,
 					MlkemEcdhe: hs13.keyShareKeys.mlkemEcdhe,
 				}

@@ -311,8 +311,13 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 		ech.innerHello = hello.clone()
 
 		// Overwrite the server name in the outer hello with the public facing
-		// name.
+		// name, and strip inner PSK / early_data from the outer hello per
+		// RFC 9849 §6.1 so inner tickets are not leaked or mis-verified on
+		// ECH rejection.
 		hello.serverName = string(ech.config.PublicName)
+		hello.pskIdentities = nil
+		hello.pskBinders = nil
+		hello.earlyData = false
 		// Generate a new random for the outer hello.
 		hello.random = make([]byte, 32)
 		_, err = io.ReadFull(c.config.rand(), hello.random)
