@@ -412,13 +412,16 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 
 	// Release key share keys and ECH context after handshake — they are only
 	// needed during the TLS handshake (for ECDHE, ML-KEM decapsulation, and
-	// ECH encryption/confirmation). Nil'ing them here allows the GC to reclaim
-	// them immediately rather than retaining them for the connection lifetime.
+	// ECH encryption/confirmation). Nil'ing both the State13 pointer target and
+	// the embedded keyShareKeysVal ensures TLS 1.2 connections (which zero
+	// State13 before returning here) never retain ML-KEM/ECDHE private keys.
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
 		c.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = nil
 		c.HandshakeState.State13.KeyShareKeys.Ecdhe = nil
 	}
+	c.HandshakeState.State13.EcdheKey = nil
+	c.keyShareKeysVal = KeySharePrivateKeys{}
 	c.echCtx = nil
 
 	if c.handshakeErr == nil {

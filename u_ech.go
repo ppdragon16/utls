@@ -53,6 +53,11 @@ type GREASEEncryptedClientHelloExtension struct {
 
 	initOnce sync.Once
 
+	// Per-instance default backing arrays for BoringGREASEECH() to avoid
+	// extra heap allocations without aliasing mutable package globals.
+	defaultCipherSuites [1]HPKESymmetricCipherSuite
+	defaultPayloadLens  [4]uint16
+
 	UnimplementedECHExtension
 }
 
@@ -308,20 +313,18 @@ func (*UnimplementedECHExtension) mustEmbedUnimplementedECHExtension() {
 	panic("mustEmbedUnimplementedECHExtension() is not implemented")
 }
 
-var (
-	boringGREASEECHCipherSuites = []HPKESymmetricCipherSuite{
-		{
-			KdfId:  dicttls.HKDF_SHA256,
-			AeadId: dicttls.AEAD_AES_128_GCM,
-		},
-	}[:1:1]
-	boringGREASEECHPayloadLens = []uint16{128, 160, 192, 224}[:4:4] // +16: 144, 176, 208, 240
-)
-
 // BoringGREASEECH returns a GREASE scheme BoringSSL uses by default.
 func BoringGREASEECH() *GREASEEncryptedClientHelloExtension {
-	return &GREASEEncryptedClientHelloExtension{
-		CandidateCipherSuites: boringGREASEECHCipherSuites,
-		CandidatePayloadLens:  boringGREASEECHPayloadLens,
+	ext := &GREASEEncryptedClientHelloExtension{
+		defaultCipherSuites: [1]HPKESymmetricCipherSuite{
+			{
+				KdfId:  dicttls.HKDF_SHA256,
+				AeadId: dicttls.AEAD_AES_128_GCM,
+			},
+		},
+		defaultPayloadLens: [4]uint16{128, 160, 192, 224}, // +16: 144, 176, 208, 240
 	}
+	ext.CandidateCipherSuites = ext.defaultCipherSuites[:1:1]
+	ext.CandidatePayloadLens = ext.defaultPayloadLens[:4:4]
+	return ext
 }

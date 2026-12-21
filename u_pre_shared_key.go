@@ -265,6 +265,15 @@ func (e *UtlsPreSharedKeyExtension) PatchBuiltHello(hello *PubClientHelloMsg) er
 	if e.Len() == 0 {
 		return nil
 	}
+	if e.cipherSuite == nil {
+		if e.Session == nil {
+			return errors.New("tls: UtlsPreSharedKeyExtension has nil Session")
+		}
+		e.cipherSuite = cipherSuiteTLS13ByID(e.Session.cipherSuite)
+		if e.cipherSuite == nil {
+			return errors.New("tls: UtlsPreSharedKeyExtension has unsupported TLS 1.3 cipher suite")
+		}
+	}
 	private := hello.getCachedPrivatePtr()
 	if private == nil {
 		private = hello.getPrivatePtr()

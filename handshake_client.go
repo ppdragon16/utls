@@ -1126,6 +1126,12 @@ func checkKeySize(n int) (max int, ok bool) {
 // c.verifiedChains and c.peerCertificates or sending the appropriate alert.
 func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 	handles := globalCertCache.newCertHandles()
+	committed := false
+	defer func() {
+		if !committed {
+			handles.release()
+		}
+	}()
 	certs := make([]*x509.Certificate, len(certificates))
 	for i, asn1Data := range certificates {
 		cert, err := globalCertCache.newCert(asn1Data)
@@ -1137,13 +1143,14 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 		if cert.cert.PublicKeyAlgorithm == x509.RSA {
 			n := cert.cert.PublicKey.(*rsa.PublicKey).N.BitLen()
 			if max, ok := checkKeySize(n); !ok {
-				handles.release()
 				c.sendAlert(alertBadCertificate)
 				return fmt.Errorf("tls: server sent certificate containing RSA key larger than %d bits", max)
 			}
 		}
 		certs[i] = cert.cert
 	}
+
+	c.peerCertificates = certs
 
 	echRejected := c.config.EncryptedClientHelloConfigList != nil && !c.echAccepted
 	if echRejected {
@@ -1154,9 +1161,9 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			}
 		} else {
 			opts := x509.VerifyOptions{
-				Roots:       c.config.RootCAs,
-				CurrentTime: c.config.time(),
-				// DNSName:       c.serverName, // [uTLS]
+				Roots:         c.config.RootCAs,
+				CurrentTime:   c.config.time(),
+				DNSName:       c.serverName,
 				Intermediates: x509.NewCertPool(),
 			}
 
@@ -1165,10 +1172,12 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 				opts.CurrentTime = certs[0].NotAfter
 			}
 
-			if len(c.config.InsecureServerNameToVerify) == 0 {
-				opts.DNSName = c.config.ServerName
-			} else if c.config.InsecureServerNameToVerify != "*" {
-				opts.DNSName = c.config.InsecureServerNameToVerify
+			if len(c.config.InsecureServerNameToVerify) != 0 {
+				if c.config.InsecureServerNameToVerify == "*" {
+					opts.DNSName = ""
+				} else {
+					opts.DNSName = c.config.InsecureServerNameToVerify
+				}
 			}
 			// [UTLS SECTION END]
 
@@ -1232,7 +1241,7 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 	}
 
 	c.activeCertHandles = handles
-	c.peerCertificates = certs
+	committed = true
 
 	if c.config.VerifyPeerCertificate != nil && !echRejected {
 		if err := c.config.VerifyPeerCertificate(certificates, c.verifiedChains); err != nil {
