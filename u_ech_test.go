@@ -3,6 +3,7 @@ package tls_test
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	tls "github.com/refraction-networking/utls"
@@ -48,6 +49,94 @@ func TestGREASEECHWrite(t *testing.T) {
 			t.Fatalf("GREASE ECH Read payload length mismatch")
 		}
 	}
+}
+
+func TestECHManualSessionOverrideReturnsErrorWithoutPanic(t *testing.T) {
+	dummyECH := []byte{0x00, 0x01} // non-empty config list triggers ECH guard
+
+	t.Run("ticket_set_with_ech_configured", func(t *testing.T) {
+		uconn := tls.UClient(nil, &tls.Config{
+			ServerName:                     "example.com",
+			ClientSessionCache:             tls.NewLRUClientSessionCache(1),
+			EncryptedClientHelloConfigList: dummyECH,
+		}, tls.HelloChrome_133)
+		ticketExt := &tls.SessionTicketExtension{
+			Initialized: true,
+			Ticket:      []byte("ticket"),
+			Session:     &tls.SessionState{},
+		}
+		if err := uconn.SetSessionTicketExtension(ticketExt); err == nil || !strings.Contains(err.Error(), "ECH") {
+			t.Fatalf("SetSessionTicketExtension with ECH = %v, want ECH error", err)
+		}
+	})
+
+	t.Run("ticket_set_before_ech_build_fails_without_panic", func(t *testing.T) {
+		cfg := &tls.Config{
+			ServerName:         "example.com",
+			ClientSessionCache: tls.NewLRUClientSessionCache(1),
+		}
+		uconn := tls.UClient(nil, cfg, tls.HelloChrome_133)
+		ticketExt := &tls.SessionTicketExtension{
+			Initialized: true,
+			Ticket:      []byte("ticket"),
+			Session:     &tls.SessionState{},
+		}
+		if err := uconn.SetSessionTicketExtension(ticketExt); err != nil {
+			t.Fatalf("SetSessionTicketExtension before ECH: %v", err)
+		}
+		cfg.EncryptedClientHelloConfigList = dummyECH
+		if err := uconn.BuildHandshakeState(); err == nil || !strings.Contains(err.Error(), "ECH") {
+			t.Fatalf("BuildHandshakeState with ECH + manual ticket = %v, want ECH error", err)
+		}
+	})
+
+	t.Run("psk_set_with_ech_configured", func(t *testing.T) {
+		uconn := tls.UClient(nil, &tls.Config{
+			ServerName:                     "example.com",
+			ClientSessionCache:             tls.NewLRUClientSessionCache(1),
+			EncryptedClientHelloConfigList: dummyECH,
+		}, tls.HelloCustom)
+		pskExt := &tls.UtlsPreSharedKeyExtension{
+			PreSharedKeyCommon: tls.PreSharedKeyCommon{
+				Identities: []tls.PskIdentity{{Label: []byte("id")}},
+				Binders:    [][]byte{make([]byte, 32)},
+				Session:    &tls.SessionState{},
+			},
+		}
+		if err := uconn.SetPskExtension(pskExt); err == nil || !strings.Contains(err.Error(), "ECH") {
+			t.Fatalf("SetPskExtension with ECH = %v, want ECH error", err)
+		}
+	})
+
+	t.Run("psk_set_before_ech_build_fails_without_panic", func(t *testing.T) {
+		cfg := &tls.Config{
+			ServerName:         "example.com",
+			ClientSessionCache: tls.NewLRUClientSessionCache(1),
+		}
+		uconn := tls.UClient(nil, cfg, tls.HelloCustom)
+		spec, err := tls.UTLSIdToSpec(tls.HelloChrome_133)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec.Extensions = append(spec.Extensions, &tls.UtlsPreSharedKeyExtension{})
+		if err := uconn.ApplyPreset(&spec); err != nil {
+			t.Fatal(err)
+		}
+		pskExt := &tls.UtlsPreSharedKeyExtension{
+			PreSharedKeyCommon: tls.PreSharedKeyCommon{
+				Identities: []tls.PskIdentity{{Label: []byte("id")}},
+				Binders:    [][]byte{make([]byte, 32)},
+				Session:    &tls.SessionState{},
+			},
+		}
+		if err := uconn.SetPskExtension(pskExt); err != nil {
+			t.Fatalf("SetPskExtension before ECH: %v", err)
+		}
+		cfg.EncryptedClientHelloConfigList = dummyECH
+		if err := uconn.BuildHandshakeState(); err == nil || !strings.Contains(err.Error(), "ECH") {
+			t.Fatalf("BuildHandshakeState with ECH + manual PSK = %v, want ECH error", err)
+		}
+	})
 }
 
 type rawECHTestSuite struct {

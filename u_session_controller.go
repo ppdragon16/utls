@@ -249,6 +249,9 @@ func (s *sessionController) overrideExtension(extension Initializable, override 
 // overridePskExt allows the user of utls to customize the psk extension.
 func (s *sessionController) overridePskExt(pskExt PreSharedKeyExtension) error {
 	panicOnNil("overrideExtension", pskExt)
+	if pskExt.IsInitialized() && len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
+		return errors.New("utls: ECH does not support manual PSK override")
+	}
 	if s.uconnRef.presetApplied {
 		found := false
 		for _, e := range s.uconnRef.Extensions {
@@ -278,6 +281,9 @@ func (s *sessionController) overridePskExt(pskExt PreSharedKeyExtension) error {
 // overrideSessionTicketExt allows the user of utls to customize the session ticket extension.
 func (s *sessionController) overrideSessionTicketExt(sessionTicketExt ISessionTicketExtension) error {
 	panicOnNil("overrideExtension", sessionTicketExt)
+	if sessionTicketExt.IsInitialized() && len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
+		return errors.New("utls: ECH does not support manual session ticket override")
+	}
 	if s.uconnRef.presetApplied {
 		found := false
 		for _, e := range s.uconnRef.Extensions {

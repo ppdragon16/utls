@@ -198,16 +198,22 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 }
 
 func (uconn *UConn) uLoadSession() error {
-	if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
-		return nil
-	}
 	switch uconn.sessionController.shouldLoadSession() {
 	case shouldReturn:
 	case shouldSetTicket:
+		if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
+			return errors.New("utls: ECH does not support manual session ticket override")
+		}
 		uconn.sessionController.setSessionTicketToUConn()
 	case shouldSetPsk:
+		if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
+			return errors.New("utls: ECH does not support manual PSK override")
+		}
 		uconn.sessionController.setPskToUConn()
 	case shouldLoad:
+		if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
+			return nil
+		}
 		hello := uconn.HandshakeState.Hello.copyToPrivate(&uconn.privateHelloVal, uconn.privateKeySharesVal[:])
 		uconn.sessionController.utlsAboutToLoadSession()
 		session, earlySecret, binderKey, err := uconn.loadSession(hello)
