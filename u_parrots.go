@@ -878,78 +878,7 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
 			}),
 		}, nil
 	case HelloChrome_133:
-		return ClientHelloSpec{
-			CipherSuites: []uint16{
-				GREASE_PLACEHOLDER,
-				TLS_AES_128_GCM_SHA256,
-				TLS_AES_256_GCM_SHA384,
-				TLS_CHACHA20_POLY1305_SHA256,
-				TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-				TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-				TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-				TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-				TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-				TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-				TLS_RSA_WITH_AES_128_GCM_SHA256,
-				TLS_RSA_WITH_AES_256_GCM_SHA384,
-				TLS_RSA_WITH_AES_128_CBC_SHA,
-				TLS_RSA_WITH_AES_256_CBC_SHA,
-			},
-			CompressionMethods: []byte{
-				0x00, // compressionNone
-			},
-			Extensions: ShuffleChromeTLSExtensions([]TLSExtension{
-				&UtlsGREASEExtension{},
-				&SNIExtension{},
-				&ExtendedMasterSecretExtension{},
-				&RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
-				&SupportedCurvesExtension{[]CurveID{
-					GREASE_PLACEHOLDER,
-					X25519MLKEM768,
-					X25519,
-					CurveP256,
-					CurveP384,
-				}},
-				&SupportedPointsExtension{SupportedPoints: []byte{
-					0x00, // pointFormatUncompressed
-				}},
-				&SessionTicketExtension{},
-				&ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
-				&StatusRequestExtension{},
-				&SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []SignatureScheme{
-					ECDSAWithP256AndSHA256,
-					PSSWithSHA256,
-					PKCS1WithSHA256,
-					ECDSAWithP384AndSHA384,
-					PSSWithSHA384,
-					PKCS1WithSHA384,
-					PSSWithSHA512,
-					PKCS1WithSHA512,
-				}},
-				&SCTExtension{},
-				&KeyShareExtension{[]KeyShare{
-					{Group: CurveID(GREASE_PLACEHOLDER), Data: []byte{0}},
-					{Group: X25519MLKEM768},
-					{Group: X25519},
-				}},
-				&PSKKeyExchangeModesExtension{[]uint8{
-					PskModeDHE,
-				}},
-				&SupportedVersionsExtension{[]uint16{
-					GREASE_PLACEHOLDER,
-					VersionTLS13,
-					VersionTLS12,
-				}},
-				&UtlsCompressCertExtension{[]CertCompressionAlgo{
-					CertCompressionBrotli,
-				}},
-				&ApplicationSettingsExtensionNew{SupportedProtocols: []string{"h2"}},
-				BoringGREASEECH(),
-				&UtlsGREASEExtension{},
-			}),
-		}, nil
+		return *newChrome133PresetSpec(), nil
 	case HelloFirefox_55, HelloFirefox_56:
 		return ClientHelloSpec{
 			TLSVersMax: VersionTLS12,
@@ -2716,38 +2645,184 @@ func ShuffleChromeTLSExtensions(exts []TLSExtension) []TLSExtension {
 	return exts
 }
 
-func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
+// chrome133PresetSlab packs the entire HelloChrome_133 / HelloChrome_Auto
+// ClientHelloSpec, its extension structs, and all small nested slices into a
+// single heap allocation while maintaining full per-connection isolation.
+type chrome133PresetSlab struct {
+	spec               ClientHelloSpec
+	cipherSuites       [16]uint16
+	compressionMethods [1]byte
+	extensions         [18]TLSExtension
+	grease1            UtlsGREASEExtension
+	grease2            UtlsGREASEExtension
+	sni                SNIExtension
+	ems                ExtendedMasterSecretExtension
+	reneg              RenegotiationInfoExtension
+	curvesExt          SupportedCurvesExtension
+	curves             [5]CurveID
+	pointsExt          SupportedPointsExtension
+	points             [1]byte
+	ticket             SessionTicketExtension
+	alpnExt            ALPNExtension
+	alpn               [2]string
+	status             StatusRequestExtension
+	sigAlgExt          SignatureAlgorithmsExtension
+	sigAlgs            [8]SignatureScheme
+	sct                SCTExtension
+	ksExt              KeyShareExtension
+	ks                 [3]KeyShare
+	ksGreaseData       [1]byte
+	pskExt             PSKKeyExchangeModesExtension
+	pskModes           [1]uint8
+	versExt            SupportedVersionsExtension
+	vers               [3]uint16
+	compCertExt        UtlsCompressCertExtension
+	compCertAlgs       [1]CertCompressionAlgo
+	alpsExt            ApplicationSettingsExtensionNew
+	alps               [1]string
+	ech                GREASEEncryptedClientHelloExtension
+}
 
+func newChrome133PresetSpec() *ClientHelloSpec {
+	s := &chrome133PresetSlab{
+		cipherSuites: [16]uint16{
+			GREASE_PLACEHOLDER,
+			TLS_AES_128_GCM_SHA256,
+			TLS_AES_256_GCM_SHA384,
+			TLS_CHACHA20_POLY1305_SHA256,
+			TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+			TLS_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_RSA_WITH_AES_128_CBC_SHA,
+			TLS_RSA_WITH_AES_256_CBC_SHA,
+		},
+		compressionMethods: [1]byte{0x00},
+		reneg:              RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
+		curves: [5]CurveID{
+			GREASE_PLACEHOLDER,
+			X25519MLKEM768,
+			X25519,
+			CurveP256,
+			CurveP384,
+		},
+		points: [1]byte{0x00},
+		alpn:   [2]string{"h2", "http/1.1"},
+		sigAlgs: [8]SignatureScheme{
+			ECDSAWithP256AndSHA256,
+			PSSWithSHA256,
+			PKCS1WithSHA256,
+			ECDSAWithP384AndSHA384,
+			PSSWithSHA384,
+			PKCS1WithSHA384,
+			PSSWithSHA512,
+			PKCS1WithSHA512,
+		},
+		pskModes:     [1]uint8{PskModeDHE},
+		vers:         [3]uint16{GREASE_PLACEHOLDER, VersionTLS13, VersionTLS12},
+		compCertAlgs: [1]CertCompressionAlgo{CertCompressionBrotli},
+		alps:         [1]string{"h2"},
+		ech: GREASEEncryptedClientHelloExtension{
+			defaultCipherSuites: [1]HPKESymmetricCipherSuite{
+				{
+					KdfId:  dicttls.HKDF_SHA256,
+					AeadId: dicttls.AEAD_AES_128_GCM,
+				},
+			},
+			defaultPayloadLens: [4]uint16{128, 160, 192, 224},
+		},
+	}
+	s.curvesExt.Curves = s.curves[:]
+	s.pointsExt.SupportedPoints = s.points[:]
+	s.alpnExt.AlpnProtocols = s.alpn[:]
+	s.sigAlgExt.SupportedSignatureAlgorithms = s.sigAlgs[:]
+	s.ks = [3]KeyShare{
+		{Group: CurveID(GREASE_PLACEHOLDER), Data: s.ksGreaseData[:]},
+		{Group: X25519MLKEM768},
+		{Group: X25519},
+	}
+	s.ksExt.KeyShares = s.ks[:]
+	s.pskExt.Modes = s.pskModes[:]
+	s.versExt.Versions = s.vers[:]
+	s.compCertExt.Algorithms = s.compCertAlgs[:]
+	s.alpsExt.SupportedProtocols = s.alps[:]
+	s.ech.CandidateCipherSuites = s.ech.defaultCipherSuites[:1:1]
+	s.ech.CandidatePayloadLens = s.ech.defaultPayloadLens[:4:4]
+
+	s.extensions = [18]TLSExtension{
+		&s.grease1,
+		&s.sni,
+		&s.ems,
+		&s.reneg,
+		&s.curvesExt,
+		&s.pointsExt,
+		&s.ticket,
+		&s.alpnExt,
+		&s.status,
+		&s.sigAlgExt,
+		&s.sct,
+		&s.ksExt,
+		&s.pskExt,
+		&s.versExt,
+		&s.compCertExt,
+		&s.alpsExt,
+		&s.ech,
+		&s.grease2,
+	}
+	s.spec = ClientHelloSpec{
+		CipherSuites:       s.cipherSuites[:],
+		CompressionMethods: s.compressionMethods[:],
+		Extensions:         ShuffleChromeTLSExtensions(s.extensions[:]),
+	}
+	return &s.spec
+}
+
+func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
+	ownSlices := false
 	if uconn.clientHelloSpec == nil {
-		var spec ClientHelloSpec
 		uconn.ClientHelloID = id
 
 		// choose/generate the spec
 		switch id.Client {
 		case helloRandomized, helloRandomizedNoALPN, helloRandomizedALPN:
-			spec, err = uconn.generateRandomizedSpec()
+			spec, err := uconn.generateRandomizedSpec()
 			if err != nil {
 				return err
 			}
+			uconn.clientHelloSpec = &spec
 		case helloCustom:
 			return nil
 		default:
-			spec, err = UTLSIdToSpec(id)
-			if err != nil {
-				return err
+			if id == HelloChrome_133 {
+				uconn.clientHelloSpec = newChrome133PresetSpec()
+			} else {
+				spec, err := UTLSIdToSpec(id)
+				if err != nil {
+					return err
+				}
+				uconn.clientHelloSpec = &spec
 			}
 		}
-
-		uconn.clientHelloSpec = &spec
+		ownSlices = true
 	}
 
-	return uconn.ApplyPreset(uconn.clientHelloSpec)
+	return uconn.applyPreset(uconn.clientHelloSpec, ownSlices)
 }
 
 // ApplyPreset should only be used in conjunction with HelloCustom to apply custom specs.
 // Fields of TLSExtensions that are slices/pointers are shared across different connections with
 // same ClientHelloSpec. It is advised to use different specs and avoid any shared state.
 func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+	return uconn.applyPreset(p, false)
+}
+
+func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 	var err error
 
 	err = uconn.setTLSVers(p.TLSVersMin, p.TLSVersMax, p.Extensions, false)
@@ -2797,16 +2872,24 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 		uconn.greaseSeed[ssl_grease_extension2] ^= 0x1010
 	}
 
-	hello.CipherSuites = make([]uint16, len(p.CipherSuites))
-	copy(hello.CipherSuites, p.CipherSuites)
+	if ownSlices {
+		hello.CipherSuites = p.CipherSuites
+	} else {
+		hello.CipherSuites = make([]uint16, len(p.CipherSuites))
+		copy(hello.CipherSuites, p.CipherSuites)
+	}
 	for i := range hello.CipherSuites {
 		if isGREASEUint16(hello.CipherSuites[i]) { // just in case the user set a GREASE value instead of unGREASEd
 			hello.CipherSuites[i] = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_cipher)
 		}
 	}
 
-	uconn.Extensions = make([]TLSExtension, len(p.Extensions))
-	copy(uconn.Extensions, p.Extensions)
+	if ownSlices {
+		uconn.Extensions = p.Extensions
+	} else {
+		uconn.Extensions = make([]TLSExtension, len(p.Extensions))
+		copy(uconn.Extensions, p.Extensions)
+	}
 
 	// Check whether NPN extension actually exists
 	var haveNPN bool
