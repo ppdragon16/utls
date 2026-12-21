@@ -1299,7 +1299,7 @@ func (c *Conn) readHandshake(transcript transcriptHash) (any, error) {
 
 	n := int(data[1])<<16 | int(data[2])<<8 | int(data[3])
 	if n > maxHandshakeSize {
-		c.sendAlertLocked(alertInternalError)
+		c.sendAlert(alertInternalError)
 		return nil, c.in.setErrorLocked(fmt.Errorf("tls: handshake message of length %d bytes exceeds maximum of %d bytes", n, maxHandshakeSize))
 	}
 	if err := c.readHandshakeBytes(4 + n); err != nil {

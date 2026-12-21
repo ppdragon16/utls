@@ -221,7 +221,7 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerParameters(encryptedExtension
 		}
 
 		// Check if the ALPN selected by the server exists in the client's list.
-		if alps, ok := hs.uconn.config.ApplicationSettings[hs.serverHello.alpnProtocol]; ok {
+		if alps, ok := hs.uconn.config.ApplicationSettings[hs.uconn.clientProtocol]; ok {
 			hs.c.utls.localApplicationSettings = alps
 		} else {
 			// return errors.New("tls: server selected ALPN doesn't match a client ALPS")
@@ -365,6 +365,23 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 	}
 	maxVersion := supportedVersions[0]
 
+	var supportedCurves []CurveID
+	if supportedVersions[0] == VersionTLS13 && len(config.CurvePreferences) != 0 {
+		supportedCurves = config.curvePreferences(maxVersion)
+		if len(supportedCurves) == 0 {
+			return nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
+		}
+	}
+
+	var ech *echClientContext
+	if c.config.EncryptedClientHelloConfigList != nil {
+		var err error
+		ech, err = c.makeECHClientContext()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// Note: random, sessionId, cipherSuites, and supportedCurves are populated
 	// directly by ApplyPreset/ApplyConfig (ApplyPreset batches random +
 	// greaseSeed + sessionId into one rand read and copies p.CipherSuites;
@@ -377,16 +394,18 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 	}
 	*hello = PubClientHelloMsg{
 		Vers:                         maxVersion,
-		CompressionMethods:           defaultCompressionMethods,
 		Ems:                          true,
 		OcspStapling:                 true,
 		Scts:                         true,
 		ServerName:                   hostnameInSNI(config.ServerName),
-		SupportedPoints:              defaultSupportedPoints,
+		SupportedCurves:              supportedCurves,
 		SecureRenegotiationSupported: true,
 		AlpnProtocols:                config.NextProtos,
 		SupportedVersions:            supportedVersions,
+		defaultBytes:                 [2]uint8{compressionNone, pointFormatUncompressed},
 	}
+	hello.CompressionMethods = hello.defaultBytes[0:1:1]
+	hello.SupportedPoints = hello.defaultBytes[1:2:2]
 
 	// The version at the beginning of the ClientHello was capped at TLS 1.2
 	// for compatibility reasons. The supported_versions extension is used
@@ -406,20 +425,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		hello.SupportedSignatureAlgorithms = testingOnlyForceClientHelloSignatureAlgorithms
 	}
 
-	if hello.SupportedVersions[0] == VersionTLS13 && len(config.CurvePreferences) != 0 {
-		hello.SupportedCurves = config.curvePreferences(maxVersion)
-		if len(hello.SupportedCurves) == 0 {
-			return nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
-		}
-	}
-
-	var ech *echClientContext
-	if c.config.EncryptedClientHelloConfigList != nil {
-		var err error
-		ech, err = c.makeECHClientContext()
-		if err != nil {
-			return nil, nil, err
-		}
+	if ech != nil {
 		hello.encryptedClientHello = []byte{1} // indicate inner hello
 		// We need to explicitly set these 1.2 fields to nil, as we do not
 		// marshal them when encoding the inner hello, otherwise transcripts

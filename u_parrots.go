@@ -2764,7 +2764,8 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 	uconn.echCtx = ech
 
 	if len(hello.CompressionMethods) == 0 {
-		hello.CompressionMethods = defaultCompressionMethods
+		hello.defaultBytes[0] = compressionNone
+		hello.CompressionMethods = hello.defaultBytes[0:1:1]
 	}
 
 	// Batch ClientHello random (32B), BoringSSL GREASE seeds, and optional

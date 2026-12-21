@@ -17,8 +17,6 @@ import (
 var (
 	precomputedDefaultCurvePreferencesTLS13  = []CurveID{X25519MLKEM768, X25519, CurveP256, CurveP384, CurveP521}[:5:5]
 	precomputedDefaultCurvePreferencesLegacy = []CurveID{X25519, CurveP256, CurveP384, CurveP521}[:4:4]
-	defaultCompressionMethods                = []uint8{compressionNone}[:1:1]
-	defaultSupportedPoints                   = []uint8{pointFormatUncompressed}[:1:1]
 )
 
 // defaultCurvePreferences is the default set of supported key exchanges, as

@@ -386,6 +386,7 @@ type PubClientHelloMsg struct {
 
 	cachedPrivateHello   *clientHelloMsg // todo: further optimize to reduce clientHelloMsg construction
 	encryptedClientHello []byte
+	defaultBytes         [2]uint8 // per-hello backing for default CompressionMethods/SupportedPoints
 }
 
 func (chm *PubClientHelloMsg) getPrivatePtr() *clientHelloMsg {
@@ -465,13 +466,18 @@ func (chm *clientHelloMsg) copyToPublic(dst *PubClientHelloMsg) {
 	if len(chm.keyShares) == 0 {
 		dst.KeyShares = nil
 	} else {
-		if cap(dst.KeyShares) >= len(chm.keyShares) {
-			dst.KeyShares = dst.KeyShares[:len(chm.keyShares)]
-		} else {
-			dst.KeyShares = make([]KeyShare, len(chm.keyShares))
+		same := len(dst.KeyShares) == len(chm.keyShares)
+		if same {
+			for i, ks := range chm.keyShares {
+				if dst.KeyShares[i].Group != ks.group || len(dst.KeyShares[i].Data) != len(ks.data) ||
+					(len(ks.data) > 0 && &dst.KeyShares[i].Data[0] != &ks.data[0]) {
+					same = false
+					break
+				}
+			}
 		}
-		for i, ks := range chm.keyShares {
-			dst.KeyShares[i] = ks.ToPublic()
+		if !same {
+			dst.KeyShares = keyShares(chm.keyShares).ToPublic()
 		}
 	}
 	dst.EarlyData = chm.earlyData
@@ -479,13 +485,19 @@ func (chm *clientHelloMsg) copyToPublic(dst *PubClientHelloMsg) {
 	if len(chm.pskIdentities) == 0 {
 		dst.PskIdentities = nil
 	} else {
-		if cap(dst.PskIdentities) >= len(chm.pskIdentities) {
-			dst.PskIdentities = dst.PskIdentities[:len(chm.pskIdentities)]
-		} else {
-			dst.PskIdentities = make([]PskIdentity, len(chm.pskIdentities))
+		same := len(dst.PskIdentities) == len(chm.pskIdentities)
+		if same {
+			for i, ps := range chm.pskIdentities {
+				if dst.PskIdentities[i].ObfuscatedTicketAge != ps.obfuscatedTicketAge ||
+					len(dst.PskIdentities[i].Label) != len(ps.label) ||
+					(len(ps.label) > 0 && &dst.PskIdentities[i].Label[0] != &ps.label[0]) {
+					same = false
+					break
+				}
+			}
 		}
-		for i, ps := range chm.pskIdentities {
-			dst.PskIdentities[i] = PskIdentity{Label: ps.label, ObfuscatedTicketAge: ps.obfuscatedTicketAge}
+		if !same {
+			dst.PskIdentities = pskIdentities(chm.pskIdentities).ToPublic()
 		}
 	}
 	dst.PskBinders = chm.pskBinders

@@ -391,13 +391,12 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 
 	// [uTLS section begins]
 	if c.isClient {
-		err := c.BuildHandshakeState()
-		if err != nil {
-			return err
-		}
+		c.handshakeErr = c.BuildHandshakeState()
 	}
 	// [uTLS section ends]
-	c.handshakeErr = c.handshakeFn(handshakeCtx)
+	if c.handshakeErr == nil {
+		c.handshakeErr = c.handshakeFn(handshakeCtx)
+	}
 
 	// Release key share keys and ECH context after handshake — they are only
 	// needed during the TLS handshake (for ECDHE, ML-KEM decapsulation, and
@@ -1075,7 +1074,7 @@ func (c *Conn) utlsHandshakeMessageType(msgType byte) (handshakeMessage, error) 
 			return new(utlsClientEncryptedExtensionsMsg), nil
 		}
 	default:
-		return nil, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+		return nil, errors.New("tls: unexpected handshake message type")
 	}
 }
 
