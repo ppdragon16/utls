@@ -29,14 +29,16 @@ var PutBuffer func([]byte)
 // struct is pooled on the heap, slicing its fields for hash.Hash interface
 // calls never triggers escape allocations.
 type hkdfState struct {
-	h        fips140.Hash
-	ipad     [128]byte
-	opad     [128]byte
-	digest   [64]byte
-	prev     [64]byte
-	keyBuf   [64]byte
-	labelBuf [516]byte // max TLS 1.3 HkdfLabel is 2 + 1 + 255 + 1 + 255 = 514 bytes
-	ctr      [1]byte
+	h             fips140.Hash
+	ipad          [128]byte
+	opad          [128]byte
+	digest        [64]byte
+	prev          [64]byte
+	keyBuf        [64]byte
+	scratch       [64]byte
+	transcriptBuf [64]byte
+	labelBuf      [516]byte // max TLS 1.3 HkdfLabel is 2 + 1 + 255 + 1 + 255 = 514 bytes
+	ctr           [1]byte
 }
 
 // Per-hash state pools: SHA-256 and SHA-384 are the only hashes used in TLS 1.3.
@@ -109,6 +111,8 @@ func putState(st *hkdfState, k hashKind) {
 	clear(st.digest[:hashLen])
 	clear(st.prev[:hashLen])
 	clear(st.keyBuf[:hashLen])
+	clear(st.scratch[:hashLen])
+	clear(st.transcriptBuf[:hashLen])
 	switch k {
 	case hashSHA256:
 		sha256StatePool.Put(st)
@@ -188,6 +192,23 @@ func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
 
 	st.initKey(prk, blockSize)
 	st.expandWithKeyInto(k, info, out)
+}
+
+// hmacWithKeyInto computes HMAC-Hash(key, data) into out (which must have
+// length hashLen and must not alias st.digest) assuming st.ipad and st.opad
+// have already been initialized via st.initKey.
+func (st *hkdfState) hmacWithKeyInto(k hashKind, data, out []byte) {
+	blockSize := k.blockSize()
+
+	st.h.Reset()
+	st.h.Write(st.ipad[:blockSize])
+	st.h.Write(data)
+	innerSum := st.h.Sum(st.digest[:0])
+
+	st.h.Reset()
+	st.h.Write(st.opad[:blockSize])
+	st.h.Write(innerSum)
+	st.h.Sum(out[:0])
 }
 
 func buildTLS13Label(st *hkdfState, label string, context []byte, length int) []byte {
@@ -367,6 +388,100 @@ func TLS13FinishedHash(h crypto.Hash, baseKey []byte, transcript fips140.Hash) [
 
 	putState(st, kind)
 	return out
+}
+
+// DeriveTLS13HandshakeSecrets derives (clientHandshakeSecret, serverHandshakeSecret,
+// masterSecret) in a single pooled hkdfState checkout and a single transcript.Sum()
+// call, reusing the handshakeSecret HMAC key schedule across all three derivations
+// (client handshake traffic, server handshake traffic, and "derived" for masterSecret).
+//
+// If precomputedDerived is non-nil (non-PSK fast path), earlySecret is unused and
+// the initial Derive-Secret(earlySecret, "derived", "") step is skipped.
+func DeriveTLS13HandshakeSecrets(
+	h crypto.Hash,
+	earlySecret, precomputedDerived, sharedSecret, emptyHash []byte,
+	transcript fips140.Hash,
+) (clientSecret, serverSecret, masterSecret []byte) {
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+	blockSize := kind.blockSize()
+
+	st := getState(kind)
+
+	earlyDerived := precomputedDerived
+	if earlyDerived == nil {
+		derivedInfo := buildTLS13Label(st, "derived", emptyHash, hashLen)
+		earlyDerived = st.scratch[:hashLen]
+		st.expandInto(kind, earlySecret, derivedInfo, earlyDerived)
+	}
+
+	if sharedSecret == nil {
+		sharedSecret = zeroBuf[:hashLen]
+	}
+	st.initKey(earlyDerived, blockSize)
+	hsSecret := st.scratch[:hashLen]
+	st.hmacWithKeyInto(kind, sharedSecret, hsSecret)
+
+	transcriptSum := transcript.Sum(st.transcriptBuf[:0])
+
+	// Initialize HMAC key schedule once for handshakeSecret and derive
+	// client_handshake_traffic_secret, server_handshake_traffic_secret, and "derived".
+	st.initKey(hsSecret, blockSize)
+
+	clientSecret = make([]byte, hashLen)
+	cInfo := buildTLS13Label(st, "c hs traffic", transcriptSum, hashLen)
+	st.expandWithKeyInto(kind, cInfo, clientSecret)
+
+	serverSecret = make([]byte, hashLen)
+	sInfo := buildTLS13Label(st, "s hs traffic", transcriptSum, hashLen)
+	st.expandWithKeyInto(kind, sInfo, serverSecret)
+
+	derivedHS := st.scratch[:hashLen]
+	dInfo := buildTLS13Label(st, "derived", emptyHash, hashLen)
+	st.expandWithKeyInto(kind, dInfo, derivedHS)
+
+	// masterSecret = HKDF-Extract(salt = derivedHS, IKM = 0^hashLen)
+	st.initKey(derivedHS, blockSize)
+	masterSecret = make([]byte, hashLen)
+	st.hmacWithKeyInto(kind, zeroBuf[:hashLen], masterSecret)
+
+	putState(st, kind)
+	return clientSecret, serverSecret, masterSecret
+}
+
+// ExpandTLS13ThreeLabelsFromTranscript derives three hash.Size()-byte secrets
+// from the same PRK and transcript hash in a single pooled hkdfState checkout,
+// one HMAC key schedule initialization, and one transcript.Sum() call.
+// Each output slice is allocated independently so callers can discard any
+// subset without pinning the remaining secrets in memory.
+func ExpandTLS13ThreeLabelsFromTranscript(
+	h crypto.Hash,
+	secret []byte,
+	label1, label2, label3 string,
+	transcript fips140.Hash,
+) (out1, out2, out3 []byte) {
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+	blockSize := kind.blockSize()
+
+	st := getState(kind)
+	transcriptSum := transcript.Sum(st.transcriptBuf[:0])
+	st.initKey(secret, blockSize)
+
+	out1 = make([]byte, hashLen)
+	info1 := buildTLS13Label(st, label1, transcriptSum, hashLen)
+	st.expandWithKeyInto(kind, info1, out1)
+
+	out2 = make([]byte, hashLen)
+	info2 := buildTLS13Label(st, label2, transcriptSum, hashLen)
+	st.expandWithKeyInto(kind, info2, out2)
+
+	out3 = make([]byte, hashLen)
+	info3 := buildTLS13Label(st, label3, transcriptSum, hashLen)
+	st.expandWithKeyInto(kind, info3, out3)
+
+	putState(st, kind)
+	return out1, out2, out3
 }
 
 func GetBufOrMake(size int) []byte {

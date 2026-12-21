@@ -438,44 +438,69 @@ func (chm *PubClientHelloMsg) getCachedPrivatePtr() *clientHelloMsg {
 	}
 }
 
+func (chm *clientHelloMsg) copyToPublic(dst *PubClientHelloMsg) {
+	dst.Raw = chm.original
+	dst.Vers = chm.vers
+	dst.Random = chm.random
+	dst.SessionId = chm.sessionId
+	dst.CipherSuites = chm.cipherSuites
+	dst.CompressionMethods = chm.compressionMethods
+	dst.NextProtoNeg = chm.nextProtoNeg
+	dst.ServerName = chm.serverName
+	dst.OcspStapling = chm.ocspStapling
+	dst.Scts = chm.scts
+	dst.Ems = chm.extendedMasterSecret
+	dst.SupportedCurves = chm.supportedCurves
+	dst.SupportedPoints = chm.supportedPoints
+	dst.TicketSupported = chm.ticketSupported
+	dst.SessionTicket = chm.sessionTicket
+	dst.SupportedSignatureAlgorithms = chm.supportedSignatureAlgorithms
+	dst.SecureRenegotiation = chm.secureRenegotiation
+	dst.SecureRenegotiationSupported = chm.secureRenegotiationSupported
+	dst.AlpnProtocols = chm.alpnProtocols
+
+	dst.SupportedSignatureAlgorithmsCert = chm.supportedSignatureAlgorithmsCert
+	dst.SupportedVersions = chm.supportedVersions
+	dst.Cookie = chm.cookie
+	if len(chm.keyShares) == 0 {
+		dst.KeyShares = nil
+	} else {
+		if cap(dst.KeyShares) >= len(chm.keyShares) {
+			dst.KeyShares = dst.KeyShares[:len(chm.keyShares)]
+		} else {
+			dst.KeyShares = make([]KeyShare, len(chm.keyShares))
+		}
+		for i, ks := range chm.keyShares {
+			dst.KeyShares[i] = ks.ToPublic()
+		}
+	}
+	dst.EarlyData = chm.earlyData
+	dst.PskModes = chm.pskModes
+	if len(chm.pskIdentities) == 0 {
+		dst.PskIdentities = nil
+	} else {
+		if cap(dst.PskIdentities) >= len(chm.pskIdentities) {
+			dst.PskIdentities = dst.PskIdentities[:len(chm.pskIdentities)]
+		} else {
+			dst.PskIdentities = make([]PskIdentity, len(chm.pskIdentities))
+		}
+		for i, ps := range chm.pskIdentities {
+			dst.PskIdentities[i] = PskIdentity{Label: ps.label, ObfuscatedTicketAge: ps.obfuscatedTicketAge}
+		}
+	}
+	dst.PskBinders = chm.pskBinders
+	dst.QuicTransportParameters = chm.quicTransportParameters
+	dst.cachedPrivateHello = chm
+	dst.encryptedClientHello = chm.encryptedClientHello
+}
+
 func (chm *clientHelloMsg) getPublicPtr() *PubClientHelloMsg {
 	if chm == nil {
 		return nil
-	} else {
-		return &PubClientHelloMsg{
-			Raw:                          chm.original,
-			Vers:                         chm.vers,
-			Random:                       chm.random,
-			SessionId:                    chm.sessionId,
-			CipherSuites:                 chm.cipherSuites,
-			CompressionMethods:           chm.compressionMethods,
-			NextProtoNeg:                 chm.nextProtoNeg,
-			ServerName:                   chm.serverName,
-			OcspStapling:                 chm.ocspStapling,
-			Scts:                         chm.scts,
-			Ems:                          chm.extendedMasterSecret,
-			SupportedCurves:              chm.supportedCurves,
-			SupportedPoints:              chm.supportedPoints,
-			TicketSupported:              chm.ticketSupported,
-			SessionTicket:                chm.sessionTicket,
-			SupportedSignatureAlgorithms: chm.supportedSignatureAlgorithms,
-			SecureRenegotiation:          chm.secureRenegotiation,
-			SecureRenegotiationSupported: chm.secureRenegotiationSupported,
-			AlpnProtocols:                chm.alpnProtocols,
-
-			SupportedSignatureAlgorithmsCert: chm.supportedSignatureAlgorithmsCert,
-			SupportedVersions:                chm.supportedVersions,
-			Cookie:                           chm.cookie,
-			KeyShares:                        keyShares(chm.keyShares).ToPublic(),
-			EarlyData:                        chm.earlyData,
-			PskModes:                         chm.pskModes,
-			PskIdentities:                    pskIdentities(chm.pskIdentities).ToPublic(),
-			PskBinders:                       chm.pskBinders,
-			QuicTransportParameters:          chm.quicTransportParameters,
-			cachedPrivateHello:               chm,
-			encryptedClientHello:             chm.encryptedClientHello,
-		}
 	}
+	pub := &PubClientHelloMsg{}
+	chm.copyToPublic(pub)
+	return pub
 }
 
 // UnmarshalClientHello allows external code to parse raw client hellos.
@@ -643,16 +668,22 @@ type KeyShares []KeyShare
 type keyShares []keyShare
 
 func (kss keyShares) ToPublic() []KeyShare {
-	var KSS []KeyShare
-	for _, ks := range kss {
-		KSS = append(KSS, ks.ToPublic())
+	if len(kss) == 0 {
+		return nil
+	}
+	KSS := make([]KeyShare, len(kss))
+	for i, ks := range kss {
+		KSS[i] = ks.ToPublic()
 	}
 	return KSS
 }
 func (KSS KeyShares) ToPrivate() []keyShare {
-	var kss []keyShare
-	for _, KS := range KSS {
-		kss = append(kss, KS.ToPrivate())
+	if len(KSS) == 0 {
+		return nil
+	}
+	kss := make([]keyShare, len(KSS))
+	for i, KS := range KSS {
+		kss[i] = KS.ToPrivate()
 	}
 	return kss
 }
@@ -668,17 +699,23 @@ type PskIdentities []PskIdentity
 type pskIdentities []pskIdentity
 
 func (pss pskIdentities) ToPublic() []PskIdentity {
-	var PSS []PskIdentity
-	for _, ps := range pss {
-		PSS = append(PSS, PskIdentity{Label: ps.label, ObfuscatedTicketAge: ps.obfuscatedTicketAge})
+	if len(pss) == 0 {
+		return nil
+	}
+	PSS := make([]PskIdentity, len(pss))
+	for i, ps := range pss {
+		PSS[i] = PskIdentity{Label: ps.label, ObfuscatedTicketAge: ps.obfuscatedTicketAge}
 	}
 	return PSS
 }
 
 func (PSS PskIdentities) ToPrivate() []pskIdentity {
-	var pss []pskIdentity
-	for _, PS := range PSS {
-		pss = append(pss, pskIdentity{label: PS.Label, obfuscatedTicketAge: PS.ObfuscatedTicketAge})
+	if len(PSS) == 0 {
+		return nil
+	}
+	pss := make([]pskIdentity, len(PSS))
+	for i, PS := range PSS {
+		pss[i] = pskIdentity{label: PS.Label, obfuscatedTicketAge: PS.ObfuscatedTicketAge}
 	}
 	return pss
 }
@@ -844,17 +881,23 @@ func (TK TicketKey) ToPrivate() ticketKey {
 }
 
 func (tks ticketKeys) ToPublic() []TicketKey {
-	var TKS []TicketKey
-	for _, ks := range tks {
-		TKS = append(TKS, ks.ToPublic())
+	if len(tks) == 0 {
+		return nil
+	}
+	TKS := make([]TicketKey, len(tks))
+	for i, ks := range tks {
+		TKS[i] = ks.ToPublic()
 	}
 	return TKS
 }
 
 func (TKS TicketKeys) ToPrivate() []ticketKey {
-	var tks []ticketKey
-	for _, TK := range TKS {
-		tks = append(tks, TK.ToPrivate())
+	if len(TKS) == 0 {
+		return nil
+	}
+	tks := make([]ticketKey, len(TKS))
+	for i, TK := range TKS {
+		tks[i] = TK.ToPrivate()
 	}
 	return tks
 }

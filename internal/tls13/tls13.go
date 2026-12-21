@@ -87,12 +87,68 @@ const (
 	resumptionLabel               = "res master"
 )
 
+// Precomputed non-PSK early secrets and their "derived" values per RFC 8446 Section 7.1:
+//   earlySecret = HKDF-Extract(0^L, 0^L)
+//   derived     = Derive-Secret(earlySecret, "derived", "")
+var (
+	noPSKEarlySecretSHA256 = [32]byte{
+		0x33, 0xad, 0x0a, 0x1c, 0x60, 0x7e, 0xc0, 0x3b,
+		0x09, 0xe6, 0xcd, 0x98, 0x93, 0x68, 0x0c, 0xe2,
+		0x10, 0xad, 0xf3, 0x00, 0xaa, 0x1f, 0x26, 0x60,
+		0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a,
+	}
+	noPSKEarlyDerivedSHA256 = [32]byte{
+		0x6f, 0x26, 0x15, 0xa1, 0x08, 0xc7, 0x02, 0xc5,
+		0x67, 0x8f, 0x54, 0xfc, 0x9d, 0xba, 0xb6, 0x97,
+		0x16, 0xc0, 0x76, 0x18, 0x9c, 0x48, 0x25, 0x0c,
+		0xeb, 0xea, 0xc3, 0x57, 0x6c, 0x36, 0x11, 0xba,
+	}
+	noPSKEarlySecretSHA384 = [48]byte{
+		0x7e, 0xe8, 0x20, 0x6f, 0x55, 0x70, 0x02, 0x3e,
+		0x6d, 0xc7, 0x51, 0x9e, 0xb1, 0x07, 0x3b, 0xc4,
+		0xe7, 0x91, 0xad, 0x37, 0xb5, 0xc3, 0x82, 0xaa,
+		0x10, 0xba, 0x18, 0xe2, 0x35, 0x7e, 0x71, 0x69,
+		0x71, 0xf9, 0x36, 0x2f, 0x2c, 0x2f, 0xe2, 0xa7,
+		0x6b, 0xfd, 0x78, 0xdf, 0xec, 0x4e, 0xa9, 0xb5,
+	}
+	noPSKEarlyDerivedSHA384 = [48]byte{
+		0x15, 0x91, 0xda, 0xc5, 0xcb, 0xbf, 0x03, 0x30,
+		0xa4, 0xa8, 0x4d, 0xe9, 0xc7, 0x53, 0x33, 0x0e,
+		0x92, 0xd0, 0x1f, 0x0a, 0x88, 0x21, 0x4b, 0x44,
+		0x64, 0x97, 0x2f, 0xd6, 0x68, 0x04, 0x9e, 0x93,
+		0xe5, 0x2f, 0x2b, 0x16, 0xfa, 0xd9, 0x22, 0xfd,
+		0xc0, 0x58, 0x44, 0x78, 0x42, 0x8f, 0x28, 0x2b,
+	}
+
+	noPSKEarlySecretObjSHA256 = EarlySecret{
+		secret:  noPSKEarlySecretSHA256[:32:32],
+		derived: noPSKEarlyDerivedSHA256[:32:32],
+		hash:    crypto.SHA256,
+	}
+	noPSKEarlySecretObjSHA384 = EarlySecret{
+		secret:  noPSKEarlySecretSHA384[:48:48],
+		derived: noPSKEarlyDerivedSHA384[:48:48],
+		hash:    crypto.SHA384,
+	}
+)
+
 type EarlySecret struct {
-	secret []byte
-	hash   crypto.Hash
+	secret  []byte
+	derived []byte // precomputed Derive-Secret(secret, "derived", "") for non-PSK; nil otherwise
+	hash    crypto.Hash
 }
 
 func NewEarlySecret(hash crypto.Hash, psk []byte) *EarlySecret {
+	if psk == nil {
+		switch hash {
+		case crypto.SHA256:
+			return &noPSKEarlySecretObjSHA256
+		case crypto.SHA384:
+			return &noPSKEarlySecretObjSHA384
+		default:
+			panic("tls13: unsupported hash")
+		}
+	}
 	return &EarlySecret{
 		secret: extract(hash, psk, nil),
 		hash:   hash,
@@ -115,9 +171,26 @@ type HandshakeSecret struct {
 }
 
 func (s *EarlySecret) HandshakeSecret(sharedSecret []byte) *HandshakeSecret {
-	derived := deriveSecret(s.hash, s.secret, "derived", nil)
+	derived := s.derived
+	if derived == nil {
+		derived = deriveSecret(s.hash, s.secret, "derived", nil)
+	}
 	return &HandshakeSecret{
 		secret: extract(s.hash, sharedSecret, derived),
+		hash:   s.hash,
+	}
+}
+
+// DeriveHandshakeSecrets derives client_handshake_traffic_secret,
+// server_handshake_traffic_secret, and MasterSecret from the early secret,
+// sharedSecret, and transcript up to ServerHello in a single pooled HKDF
+// state checkout and a single transcript.Sum() call.
+func (s *EarlySecret) DeriveHandshakeSecrets(sharedSecret []byte, transcript fips140.Hash) (clientSecret, serverSecret []byte, masterSecret *MasterSecret) {
+	cSec, sSec, mSec := hkdf.DeriveTLS13HandshakeSecrets(
+		s.hash, s.secret, s.derived, sharedSecret, emptyHash(s.hash), transcript,
+	)
+	return cSec, sSec, &MasterSecret{
+		secret: mSec,
 		hash:   s.hash,
 	}
 }
@@ -168,6 +241,23 @@ func (s *MasterSecret) ResumptionMasterSecret(transcript fips140.Hash) []byte {
 type ExporterMasterSecret struct {
 	secret []byte
 	hash   crypto.Hash
+}
+
+// ApplicationAndExporterSecrets derives client_application_traffic_secret_0,
+// server_application_traffic_secret_0, and exporter_master_secret from the
+// master secret and the transcript up to the server Finished in a single
+// pooled HKDF state checkout, one HMAC key schedule initialization, and one
+// transcript.Sum() call.
+func (s *MasterSecret) ApplicationAndExporterSecrets(transcript fips140.Hash) (clientSecret, serverSecret []byte, expMasterSecret *ExporterMasterSecret) {
+	cSec, sSec, eSec := hkdf.ExpandTLS13ThreeLabelsFromTranscript(
+		s.hash, s.secret,
+		clientApplicationTrafficLabel, serverApplicationTrafficLabel, exporterLabel,
+		transcript,
+	)
+	return cSec, sSec, &ExporterMasterSecret{
+		secret: eSec,
+		hash:   s.hash,
+	}
 }
 
 // ExporterMasterSecret derives the exporter_master_secret from the master secret

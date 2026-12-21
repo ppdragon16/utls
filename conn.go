@@ -1799,28 +1799,27 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 		c.quic.cancelc = handshakeCtx.Done()
 		c.quic.cancel = cancel
 	} else if ctx.Done() != nil {
-		// Start the "interrupter" goroutine, if this context might be canceled.
+		// Register a cancellation callback if this context might be canceled.
 		// (The background context cannot).
 		//
-		// The interrupter goroutine waits for the input context to be done and
-		// closes the connection if this happens before the function returns.
-		done := make(chan struct{})
-		interruptRes := make(chan error, 1)
+		// If ctx is canceled before the handshake returns, close the connection
+		// to unblock any pending I/O and return the context error.
+		var wg sync.WaitGroup
+		var ctxErr error
+		wg.Add(1)
+		stop := context.AfterFunc(ctx, func() {
+			defer wg.Done()
+			// Close the connection, discarding the error
+			_ = c.conn.Close()
+			ctxErr = ctx.Err()
+		})
 		defer func() {
-			close(done)
-			if ctxErr := <-interruptRes; ctxErr != nil {
-				// Return context error to user.
-				ret = ctxErr
-			}
-		}()
-		go func() {
-			select {
-			case <-handshakeCtx.Done():
-				// Close the connection, discarding the error
-				_ = c.conn.Close()
-				interruptRes <- handshakeCtx.Err()
-			case <-done:
-				interruptRes <- nil
+			if !stop() {
+				wg.Wait()
+				if ctxErr != nil {
+					// Return context error to user.
+					ret = ctxErr
+				}
 			}
 		}()
 	}

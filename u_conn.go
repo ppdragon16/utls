@@ -341,32 +341,31 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	// this cancellation. In the former case, we need to close the connection.
 	defer cancel()
 
-	// Start the "interrupter" goroutine, if this context might be canceled.
+	// Register a cancellation callback if this context might be canceled.
 	// (The background context cannot).
 	//
-	// The interrupter goroutine waits for the input context to be done and
-	// closes the connection if this happens before the function returns.
+	// If ctx is canceled before the handshake returns, close the connection
+	// to unblock any pending I/O and return the context error.
 	if c.quic != nil {
 		c.quic.cancelc = handshakeCtx.Done()
 		c.quic.cancel = cancel
 	} else if ctx.Done() != nil {
-		done := make(chan struct{})
-		interruptRes := make(chan error, 1)
+		var wg sync.WaitGroup
+		var ctxErr error
+		wg.Add(1)
+		stop := context.AfterFunc(ctx, func() {
+			defer wg.Done()
+			// Close the connection, discarding the error
+			_ = c.conn.Close()
+			ctxErr = ctx.Err()
+		})
 		defer func() {
-			close(done)
-			if ctxErr := <-interruptRes; ctxErr != nil {
-				// Return context error to user.
-				ret = ctxErr
-			}
-		}()
-		go func() {
-			select {
-			case <-handshakeCtx.Done():
-				// Close the connection, discarding the error
-				_ = c.conn.Close()
-				interruptRes <- handshakeCtx.Err()
-			case <-done:
-				interruptRes <- nil
+			if !stop() {
+				wg.Wait()
+				if ctxErr != nil {
+					// Return context error to user.
+					ret = ctxErr
+				}
 			}
 		}()
 	}

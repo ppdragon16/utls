@@ -667,11 +667,8 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		earlySecret = tls13.NewEarlySecret(hs.suite.hash, nil)
 	}
 
-	handshakeSecret := earlySecret.HandshakeSecret(sharedKey)
-
-	clientSecret := handshakeSecret.ClientHandshakeTrafficSecret(hs.transcript)
+	clientSecret, serverSecret, masterSecret := earlySecret.DeriveHandshakeSecrets(sharedKey, hs.transcript)
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
-	serverSecret := handshakeSecret.ServerHandshakeTrafficSecret(hs.transcript)
 	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
 
 	if c.quic != nil {
@@ -693,7 +690,7 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		return err
 	}
 
-	hs.masterSecret = handshakeSecret.MasterSecret()
+	hs.masterSecret = masterSecret
 
 	return nil
 }
@@ -921,8 +918,9 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 
 	// Derive secrets that take context through the server Finished.
 
-	hs.trafficSecret = hs.masterSecret.ClientApplicationTrafficSecret(hs.transcript)
-	serverSecret := hs.masterSecret.ServerApplicationTrafficSecret(hs.transcript)
+	var serverSecret []byte
+	var expMasterSecret *tls13.ExporterMasterSecret
+	hs.trafficSecret, serverSecret, expMasterSecret = hs.masterSecret.ApplicationAndExporterSecrets(hs.transcript)
 	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret)
 
 	err = c.config.writeKeyLog(keyLogLabelClientTraffic, hs.hello.random, hs.trafficSecret)
@@ -936,7 +934,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 		return err
 	}
 
-	c.ekm = hs.suite.exportKeyingMaterial(hs.masterSecret, hs.transcript)
+	c.ekm = hs.suite.exportKeyingMaterialFromSecret(expMasterSecret)
 
 	return nil
 }

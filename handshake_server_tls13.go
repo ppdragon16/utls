@@ -53,10 +53,9 @@ type serverHandshakeStateTLS13 struct {
 	suite           *cipherSuiteTLS13
 	cert            *Certificate
 	sigAlg          SignatureScheme
-	earlySecret     *tls13.EarlySecret
-	sharedKey       []byte
-	handshakeSecret *tls13.HandshakeSecret
-	masterSecret    *tls13.MasterSecret
+	earlySecret    *tls13.EarlySecret
+	sharedKey      []byte
+	masterSecret   *tls13.MasterSecret
 	trafficSecret   []byte // client_application_traffic_secret_0
 	transcript      hash.Hash
 	clientFinished  []byte
@@ -767,11 +766,9 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 	if earlySecret == nil {
 		earlySecret = tls13.NewEarlySecret(hs.suite.hash, nil)
 	}
-	hs.handshakeSecret = earlySecret.HandshakeSecret(hs.sharedKey)
-
-	clientSecret := hs.handshakeSecret.ClientHandshakeTrafficSecret(hs.transcript)
+	clientSecret, serverSecret, masterSecret := earlySecret.DeriveHandshakeSecrets(hs.sharedKey, hs.transcript)
+	hs.masterSecret = masterSecret
 	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
-	serverSecret := hs.handshakeSecret.ServerHandshakeTrafficSecret(hs.transcript)
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
 
 	if c.quic != nil {
@@ -906,10 +903,9 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 
 	// Derive secrets that take context through the server Finished.
 
-	hs.masterSecret = hs.handshakeSecret.MasterSecret()
-
-	hs.trafficSecret = hs.masterSecret.ClientApplicationTrafficSecret(hs.transcript)
-	serverSecret := hs.masterSecret.ServerApplicationTrafficSecret(hs.transcript)
+	var serverSecret []byte
+	var expMasterSecret *tls13.ExporterMasterSecret
+	hs.trafficSecret, serverSecret, expMasterSecret = hs.masterSecret.ApplicationAndExporterSecrets(hs.transcript)
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret)
 
 	if c.quic != nil {
@@ -931,7 +927,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 		return err
 	}
 
-	c.ekm = hs.suite.exportKeyingMaterial(hs.masterSecret, hs.transcript)
+	c.ekm = hs.suite.exportKeyingMaterialFromSecret(expMasterSecret)
 
 	// If we did not request client certificates, at this point we can
 	// precompute the client finished and roll the transcript forward to send

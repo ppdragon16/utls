@@ -63,11 +63,12 @@ func readUint16LengthPrefixed(s *cryptobyte.String, out *[]byte) bool {
 }
 
 // extSet tracks seen extension IDs during ClientHello/ServerHello unmarshaling.
-// Up to 16 extensions are stored inline on the stack (covering all ServerHellos
-// and virtually all ClientHellos with zero heap allocations), spilling to a map
-// only when more than 16 extensions are present to avoid quadratic worst cases.
+// Up to 24 extensions are stored inline on the stack (covering all ServerHellos
+// and modern browser ClientHellos such as Chrome with 18+ extensions with zero
+// heap allocations), spilling to a map only when more than 24 extensions are
+// present to avoid quadratic worst cases.
 type extSet struct {
-	inline   [16]uint16
+	inline   [24]uint16
 	n        int
 	overflow map[uint16]bool
 }

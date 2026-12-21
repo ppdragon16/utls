@@ -2755,18 +2755,13 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 		return err
 	}
 
-	privateHello, clientKeySharePrivate, ech, err := uconn.makeClientHelloForApplyPreset()
+	hello, ech, err := uconn.makeClientHelloForApplyPreset()
 	if err != nil {
 		return err
 	}
-	uconn.HandshakeState.Hello = privateHello.getPublicPtr()
-	if clientKeySharePrivate != nil {
-		uconn.HandshakeState.State13.KeyShareKeys = clientKeySharePrivate.ToPublic()
-	} else {
-		uconn.HandshakeState.State13.KeyShareKeys = &KeySharePrivateKeys{}
-	}
+	uconn.HandshakeState.Hello = hello
+	uconn.HandshakeState.State13.KeyShareKeys = &KeySharePrivateKeys{}
 	uconn.echCtx = ech
-	hello := uconn.HandshakeState.Hello
 
 	if len(hello.CompressionMethods) == 0 {
 		hello.CompressionMethods = []uint8{compressionNone}
@@ -2867,11 +2862,15 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 						return err
 					}
 
+					keyShareData := make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
 					if curveID == X25519Kyber768Draft00 {
-						ext.KeyShares[i].Data = append(ecdheKey.PublicKey().Bytes(), mlkemKey.EncapsulationKey().Bytes()...)
+						copy(keyShareData, ecdheKey.PublicKey().Bytes())
+						copy(keyShareData[x25519PublicKeySize:], mlkemKey.EncapsulationKey().Bytes())
 					} else {
-						ext.KeyShares[i].Data = append(mlkemKey.EncapsulationKey().Bytes(), ecdheKey.PublicKey().Bytes()...)
+						copy(keyShareData, mlkemKey.EncapsulationKey().Bytes())
+						copy(keyShareData[mlkem.EncapsulationKeySize768:], ecdheKey.PublicKey().Bytes())
 					}
+					ext.KeyShares[i].Data = keyShareData
 					uconn.HandshakeState.State13.KeyShareKeys.Mlkem = mlkemKey
 					uconn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = ecdheKey
 				} else {

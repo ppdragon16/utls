@@ -34,4 +34,20 @@ func TestHKDFAllocBudget(t *testing.T) {
 	if allocs := testing.AllocsPerRun(50, func() { _ = TLS13FinishedHash(crypto.SHA256, secret, transcript) }); allocs > 1 {
 		t.Errorf("TLS13FinishedHash allocs = %.1f, want <= 1", allocs)
 	}
+	emptyHash := sha256.Sum256(nil)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _, _ = DeriveTLS13HandshakeSecrets(crypto.SHA256, nil, secret, secret, emptyHash[:], transcript)
+	}); allocs > 3 {
+		t.Errorf("DeriveTLS13HandshakeSecrets(no-PSK) allocs = %.1f, want <= 3", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _, _ = DeriveTLS13HandshakeSecrets(crypto.SHA256, secret, nil, secret, emptyHash[:], transcript)
+	}); allocs > 3 {
+		t.Errorf("DeriveTLS13HandshakeSecrets(PSK) allocs = %.1f, want <= 3", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _, _ = ExpandTLS13ThreeLabelsFromTranscript(crypto.SHA256, secret, "c ap traffic", "s ap traffic", "exp master", transcript)
+	}); allocs > 3 {
+		t.Errorf("ExpandTLS13ThreeLabelsFromTranscript allocs = %.1f, want <= 3", allocs)
+	}
 }

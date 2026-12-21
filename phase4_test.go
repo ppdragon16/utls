@@ -193,32 +193,32 @@ func TestTranscriptMsgOriginalBytesAndRightSizedBuf(t *testing.T) {
 
 func TestExtSetInlineAndOverflow(t *testing.T) {
 	var s extSet
-	// Add 16 unique extensions inline.
-	for i := uint16(1); i <= 16; i++ {
+	// Add 24 unique extensions inline (covers Chrome's ~18 extensions without spilling).
+	for i := uint16(1); i <= 24; i++ {
 		if !s.add(i) {
 			t.Fatalf("add(%d) = false, want true", i)
 		}
 	}
 	if s.overflow != nil {
-		t.Fatal("extSet spilled to map at 16 extensions")
+		t.Fatal("extSet spilled to map at 24 extensions")
 	}
 	// Duplicate detection while still inline.
-	if s.add(1) || s.add(16) {
+	if s.add(1) || s.add(24) {
 		t.Fatal("duplicate detected as new while inline")
 	}
-	// 17th spills to map.
-	if !s.add(17) {
-		t.Fatal("add(17) = false, want true")
+	// 25th spills to map.
+	if !s.add(25) {
+		t.Fatal("add(25) = false, want true")
 	}
 	if s.overflow == nil {
-		t.Fatal("extSet did not spill to map at 17 extensions")
+		t.Fatal("extSet did not spill to map at 25 extensions")
 	}
 	// Duplicates of both previously-inline and newly-added IDs must fail.
-	if s.add(1) || s.add(16) || s.add(17) {
+	if s.add(1) || s.add(24) || s.add(25) {
 		t.Fatal("duplicate detected as new after spill")
 	}
-	if !s.add(18) {
-		t.Fatal("add(18) = false, want true")
+	if !s.add(26) {
+		t.Fatal("add(26) = false, want true")
 	}
 }
 

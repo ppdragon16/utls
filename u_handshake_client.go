@@ -323,30 +323,30 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 	return hello, nil
 }
 
-func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, error) {
+func (c *Conn) makeClientHelloForApplyPreset() (*PubClientHelloMsg, *echClientContext, error) {
 	config := c.config
 
 	// [UTLS SECTION START]
 	if len(config.ServerName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
-		return nil, nil, nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
+		return nil, nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 	// [UTLS SECTION END]
 
 	nextProtosLength := 0
 	for _, proto := range config.NextProtos {
 		if l := len(proto); l == 0 || l > 255 {
-			return nil, nil, nil, errors.New("tls: invalid NextProtos value")
+			return nil, nil, errors.New("tls: invalid NextProtos value")
 		} else {
 			nextProtosLength += 1 + l
 		}
 	}
 	if nextProtosLength > 0xffff {
-		return nil, nil, nil, errors.New("tls: NextProtos values too large")
+		return nil, nil, errors.New("tls: NextProtos values too large")
 	}
 
 	supportedVersions := config.supportedVersions(roleClient)
 	if len(supportedVersions) == 0 {
-		return nil, nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
+		return nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
 	maxVersion := config.maxSupportedVersion(roleClient)
 
@@ -355,41 +355,41 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
 	// greaseSeed + sessionId into one rand read and copies p.CipherSuites;
 	// SupportedCurvesExtension.writeToUConn overwrites supportedCurves), so we
 	// skip building discarded default slices here.
-	hello := &clientHelloMsg{
-		vers:                         maxVersion,
-		compressionMethods:           []uint8{compressionNone},
-		extendedMasterSecret:         true,
-		ocspStapling:                 true,
-		scts:                         true,
-		serverName:                   hostnameInSNI(config.ServerName),
-		supportedPoints:              []uint8{pointFormatUncompressed},
-		secureRenegotiationSupported: true,
-		alpnProtocols:                config.NextProtos,
-		supportedVersions:            supportedVersions,
+	hello := &PubClientHelloMsg{
+		Vers:                         maxVersion,
+		CompressionMethods:           []uint8{compressionNone},
+		Ems:                          true,
+		OcspStapling:                 true,
+		Scts:                         true,
+		ServerName:                   hostnameInSNI(config.ServerName),
+		SupportedPoints:              []uint8{pointFormatUncompressed},
+		SecureRenegotiationSupported: true,
+		AlpnProtocols:                config.NextProtos,
+		SupportedVersions:            supportedVersions,
 	}
 
 	// The version at the beginning of the ClientHello was capped at TLS 1.2
 	// for compatibility reasons. The supported_versions extension is used
 	// to negotiate versions now. See RFC 8446, Section 4.2.1.
-	if hello.vers > VersionTLS12 {
-		hello.vers = VersionTLS12
+	if hello.Vers > VersionTLS12 {
+		hello.Vers = VersionTLS12
 	}
 
 	if c.handshakes > 0 {
-		hello.secureRenegotiation = c.clientFinished[:]
+		hello.SecureRenegotiation = c.clientFinished[:]
 	}
 
 	if maxVersion >= VersionTLS12 {
-		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms()
+		hello.SupportedSignatureAlgorithms = supportedSignatureAlgorithms()
 	}
 	if testingOnlyForceClientHelloSignatureAlgorithms != nil {
-		hello.supportedSignatureAlgorithms = testingOnlyForceClientHelloSignatureAlgorithms
+		hello.SupportedSignatureAlgorithms = testingOnlyForceClientHelloSignatureAlgorithms
 	}
 
-	if hello.supportedVersions[0] == VersionTLS13 && len(config.CurvePreferences) != 0 {
-		hello.supportedCurves = config.curvePreferences(maxVersion)
-		if len(hello.supportedCurves) == 0 {
-			return nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
+	if hello.SupportedVersions[0] == VersionTLS13 && len(config.CurvePreferences) != 0 {
+		hello.SupportedCurves = config.curvePreferences(maxVersion)
+		if len(hello.SupportedCurves) == 0 {
+			return nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
 		}
 	}
 
@@ -398,19 +398,19 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
 		var err error
 		ech, err = c.makeECHClientContext()
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		hello.encryptedClientHello = []byte{1} // indicate inner hello
 		// We need to explicitly set these 1.2 fields to nil, as we do not
 		// marshal them when encoding the inner hello, otherwise transcripts
 		// will later mismatch.
-		hello.supportedPoints = nil
-		hello.ticketSupported = false
-		hello.secureRenegotiationSupported = false
-		hello.extendedMasterSecret = false
+		hello.SupportedPoints = nil
+		hello.TicketSupported = false
+		hello.SecureRenegotiationSupported = false
+		hello.Ems = false
 	}
 
-	return hello, nil, ech, nil
+	return hello, ech, nil
 }
 
 // clientHandshakeWithOneState checks that exactly one expected state is set (1.2 or 1.3)
@@ -419,7 +419,13 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	// [uTLS section begins]
 	hello := c.HandshakeState.Hello.getPrivatePtr()
 	ech := c.echCtx
-	defer func() { c.HandshakeState.Hello = hello.getPublicPtr() }()
+	defer func() {
+		if c.HandshakeState.Hello != nil {
+			hello.copyToPublic(c.HandshakeState.Hello)
+		} else {
+			c.HandshakeState.Hello = hello.getPublicPtr()
+		}
+	}()
 
 	sessionIsLocked := c.utls.sessionController.isSessionLocked()
 

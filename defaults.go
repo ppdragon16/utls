@@ -52,7 +52,7 @@ var defaultSupportedSignatureAlgorithms = []SignatureScheme{
 
 var precomputedDefaultCipherSuites = func() []uint16 {
 	suites := slices.Clone(cipherSuitesPreferenceOrder)
-	return slices.DeleteFunc(suites, func(c uint16) bool {
+	return slices.Clip(slices.DeleteFunc(suites, func(c uint16) bool {
 		return disabledCipherSuites[c] ||
 			// [uTLS section begins]
 			// tlsrsakex.Value() != "1" && rsaKexCiphers[c] ||
@@ -60,7 +60,7 @@ var precomputedDefaultCipherSuites = func() []uint16 {
 			rsaKexCiphers[c] ||
 			tdesCiphers[c]
 		// [uTLS section ends]
-	})
+	}))
 }()
 
 func defaultCipherSuites() []uint16 {

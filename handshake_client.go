@@ -178,8 +178,11 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 			}
 			mlkemEncapsulationKey := keyShareKeys.mlkem.EncapsulationKey().Bytes()
 			x25519EphemeralKey := keyShareKeys.ecdhe.PublicKey().Bytes()
+			keyShareData := make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
+			copy(keyShareData, mlkemEncapsulationKey)
+			copy(keyShareData[mlkem.EncapsulationKeySize768:], x25519EphemeralKey)
 			hello.keyShares = []keyShare{
-				{group: X25519MLKEM768, data: append(mlkemEncapsulationKey, x25519EphemeralKey...)},
+				{group: X25519MLKEM768, data: keyShareData},
 			}
 			// If both X25519MLKEM768 and X25519 are supported, we send both key
 			// shares (as a fallback) and we reuse the same X25519 ephemeral

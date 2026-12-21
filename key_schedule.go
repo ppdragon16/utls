@@ -43,7 +43,12 @@ func (c *cipherSuiteTLS13) finishedHash(baseKey []byte, transcript hash.Hash) []
 // exportKeyingMaterial implements RFC5705 exporters for TLS 1.3 according to
 // RFC 8446, Section 7.5.
 func (c *cipherSuiteTLS13) exportKeyingMaterial(s *tls13.MasterSecret, transcript hash.Hash) func(string, []byte, int) ([]byte, error) {
-	expMasterSecret := s.ExporterMasterSecret(transcript)
+	return c.exportKeyingMaterialFromSecret(s.ExporterMasterSecret(transcript))
+}
+
+// exportKeyingMaterialFromSecret wraps an already-derived ExporterMasterSecret
+// into a connection EKM closure without retaining the MasterSecret.
+func (c *cipherSuiteTLS13) exportKeyingMaterialFromSecret(expMasterSecret *tls13.ExporterMasterSecret) func(string, []byte, int) ([]byte, error) {
 	return func(label string, context []byte, length int) ([]byte, error) {
 		return expMasterSecret.Exporter(label, context, length), nil
 	}
