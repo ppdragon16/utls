@@ -43,23 +43,23 @@ type echServerContext struct {
 }
 
 type serverHandshakeStateTLS13 struct {
-	c               *Conn
-	ctx             context.Context
-	clientHello     *clientHelloMsg
-	hello           *serverHelloMsg
-	sentDummyCCS    bool
-	usingPSK        bool
-	earlyData       bool
-	suite           *cipherSuiteTLS13
-	cert            *Certificate
-	sigAlg          SignatureScheme
+	c              *Conn
+	ctx            context.Context
+	clientHello    *clientHelloMsg
+	hello          *serverHelloMsg
+	sentDummyCCS   bool
+	usingPSK       bool
+	earlyData      bool
+	suite          *cipherSuiteTLS13
+	cert           *Certificate
+	sigAlg         SignatureScheme
 	earlySecret    *tls13.EarlySecret
 	sharedKey      []byte
 	masterSecret   *tls13.MasterSecret
-	trafficSecret   []byte // client_application_traffic_secret_0
-	transcript      hash.Hash
-	clientFinished  []byte
-	echContext      *echServerContext
+	trafficSecret  []byte // client_application_traffic_secret_0
+	transcript     hash.Hash
+	clientFinished []byte
+	echContext     *echServerContext
 }
 
 func (hs *serverHandshakeStateTLS13) handshake() error {
@@ -1077,12 +1077,15 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 		stateBuf := getBuf(256)[:0]
 		stateBytes, err := state.appendBytes(stateBuf)
 		if err != nil {
+			clear(stateBuf[:cap(stateBuf)])
 			putBuf(stateBuf)
 			c.sendAlert(alertInternalError)
 			return err
 		}
 		m.label, err = c.config.encryptTicket(stateBytes, c.ticketKeys)
-		putBuf(stateBytes)
+		clear(stateBytes)
+		clear(stateBuf[:cap(stateBuf)])
+		putBuf(stateBuf)
 		if err != nil {
 			return err
 		}

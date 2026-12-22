@@ -1,8 +1,10 @@
 package tls
 
 import (
+	"bytes"
 	"net"
 	"testing"
+	"unsafe"
 )
 
 func TestSetSNIPreservesIPLiteralAndEmptySNIExtensionPreservesConfigServerName(t *testing.T) {
@@ -165,5 +167,87 @@ func TestConnFlushAndCloseRecyclesSendBufSafely(t *testing.T) {
 	}
 	if conn.sendBuf != nil || conn.buffering {
 		t.Fatalf("Close did not recycle sendBuf / clear buffering: sendBuf=%v buffering=%v", conn.sendBuf != nil, conn.buffering)
+	}
+}
+
+func TestSendSessionTicketReturnsOriginalPooledBufAndClearsSecretOnGrow(t *testing.T) {
+	origGet, origPut := GetBuffer, PutBuffer
+	defer func() {
+		GetBuffer = origGet
+		PutBuffer = origPut
+	}()
+
+	var gotPtrs []*byte
+	var putBufs [][]byte
+	GetBuffer = func(size int) []byte {
+		b := make([]byte, size)
+		gotPtrs = append(gotPtrs, unsafe.SliceData(b))
+		return b
+	}
+	PutBuffer = func(b []byte) {
+		putBufs = append(putBufs, b)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := c2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	cfg := &Config{
+		SessionTicketKey: [32]byte{1, 2, 3, 4},
+	}
+	conn := Server(c1, cfg)
+	conn.vers = VersionTLS13
+	conn.cipherSuite = TLS_AES_128_GCM_SHA256
+	conn.resumptionSecret = bytes.Repeat([]byte{0x5A}, 32)
+	conn.ticketKeys = []ticketKey{cfg.ticketKeyFromBytes(cfg.SessionTicketKey)}
+	conn.isHandshakeComplete.Store(true)
+
+	// Force SessionState.appendBytes to exceed the initial 256B pooled buffer.
+	extra := [][]byte{bytes.Repeat([]byte{0xEE}, 512)}
+	if err := conn.sendSessionTicket(false, extra); err != nil {
+		t.Fatalf("sendSessionTicket: %v", err)
+	}
+
+	// Verify the original 256B stateBuf was returned (not a grown slice) and cleared.
+	foundOriginal256 := false
+	for _, b := range putBufs {
+		if cap(b) == 256 {
+			ptr := unsafe.SliceData(b)
+			for _, gp := range gotPtrs {
+				if gp == ptr {
+					foundOriginal256 = true
+					full := b[:cap(b)]
+					for i, v := range full {
+						if v != 0 {
+							t.Fatalf("returned 256B stateBuf[%d] = 0x%02x, want cleared 0x00", i, v)
+						}
+					}
+				}
+			}
+		} else if cap(b) > 256 {
+			// Ensure no non-pooled grown cryptobyte slice was passed to PutBuffer.
+			ptr := unsafe.SliceData(b)
+			matched := false
+			for _, gp := range gotPtrs {
+				if gp == ptr {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("PutBuffer received non-pooled grown slice (cap=%d)", cap(b))
+			}
+		}
+	}
+	if !foundOriginal256 {
+		t.Fatalf("original 256B stateBuf was leaked (never returned to PutBuffer)")
 	}
 }
