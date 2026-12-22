@@ -441,7 +441,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		return nil, nil, nil, nil
 	}
 	cs, ok := c.config.ClientSessionCache.Get(cacheKey)
-	if !ok || cs == nil {
+	if !ok || cs == nil || cs.session == nil {
 		return nil, nil, nil, nil
 	}
 	session = cs.session
@@ -478,7 +478,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		// [UTLS SECTION START]
 		var dnsName string
 		if len(c.config.InsecureServerNameToVerify) == 0 {
-			dnsName = c.config.ServerName
+			dnsName = c.effectiveServerName()
 		} else if c.config.InsecureServerNameToVerify != "*" {
 			dnsName = c.config.InsecureServerNameToVerify
 		}
@@ -527,7 +527,9 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 
 	if c.quic != nil {
 		if c.quic.enableSessionEvents {
-			c.quicResumeSession(session)
+			if err := c.quicResumeSession(session); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 
 		// For 0-RTT, the cipher suite has to match exactly, and we need to be
@@ -576,7 +578,9 @@ func (c *Conn) pickTLSVersion(serverHello *serverHelloMsg) error {
 	}
 
 	vers, ok := c.config.mutualVersion(roleClient, []uint16{peerVersion})
-	if !ok || (c.quic != nil && vers != VersionTLS13) {
+	if !ok || (c.quic != nil && vers != VersionTLS13) ||
+		(c.utls.minVersion != 0 && vers < c.utls.minVersion) ||
+		(c.utls.maxVersion != 0 && vers > c.utls.maxVersion) {
 		c.sendAlert(alertProtocolVersion)
 		return fmt.Errorf("tls: server selected unsupported protocol version %x", peerVersion)
 	}
@@ -1213,7 +1217,7 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 		}
 
 		if len(c.config.InsecureServerNameToVerify) == 0 {
-			opts.DNSName = c.config.ServerName
+			opts.DNSName = c.effectiveServerName()
 		} else if c.config.InsecureServerNameToVerify != "*" {
 			opts.DNSName = c.config.InsecureServerNameToVerify
 		}
@@ -1348,8 +1352,8 @@ func (c *Conn) getClientCertificate(cri *CertificateRequestInfo) (*Certificate, 
 // clientSessionCacheKey returns a key used to cache sessionTickets that could
 // be used to resume previously negotiated TLS sessions with a server.
 func (c *Conn) clientSessionCacheKey() string {
-	if len(c.config.ServerName) > 0 {
-		return c.config.ServerName
+	if sn := c.effectiveServerName(); len(sn) > 0 {
+		return sn
 	}
 	if c.conn != nil {
 		return c.conn.RemoteAddr().String()

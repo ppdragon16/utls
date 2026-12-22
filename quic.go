@@ -208,10 +208,10 @@ func (q *QUICConn) Start(ctx context.Context) error {
 	if q.conn.quic.started {
 		return quicError(errors.New("tls: Start called more than once"))
 	}
-	q.conn.quic.started = true
 	if q.conn.config.MinVersion < VersionTLS13 {
 		return quicError(errors.New("tls: Config MinVersion must be at least TLS 1.3"))
 	}
+	q.conn.quic.started = true
 	go q.conn.HandshakeContext(ctx)
 	if _, ok := <-q.conn.quic.blockedc; !ok {
 		return q.conn.handshakeErr
@@ -334,7 +334,7 @@ func (q *QUICConn) StoreSession(session *SessionState) error {
 		return quicError(errors.New("tls: StoreSessionTicket called on the server"))
 	}
 	cacheKey := c.clientSessionCacheKey()
-	if cacheKey == "" {
+	if cacheKey == "" || c.config.ClientSessionCache == nil || session == nil {
 		return nil
 	}
 	cs := &ClientSessionState{session: session}

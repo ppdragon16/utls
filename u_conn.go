@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/refraction-networking/utls/internal/fips140tls"
 	"github.com/refraction-networking/utls/internal/hkdf"
 )
 
@@ -269,7 +270,7 @@ func (uconn *UConn) DidTls12Resume() bool {
 // as it only handles session override of TLS 1.2
 func (uconn *UConn) SetSessionState(session *ClientSessionState) error {
 	sessionTicketExt := &SessionTicketExtension{Initialized: true}
-	if session != nil {
+	if session != nil && session.session != nil {
 		sessionTicketExt.Ticket = session.session.ticket
 		sessionTicketExt.Session = session.session
 	}
@@ -322,7 +323,8 @@ func (uconn *UConn) SetClientRandom(r []byte) error {
 
 func (uconn *UConn) SetSNI(sni string) {
 	hname := hostnameInSNI(sni)
-	uconn.config.ServerName = hname
+	uconn.utls.serverName = hname
+	uconn.utls.serverNameSet = true
 	if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
 		return
 	}
@@ -809,6 +811,23 @@ func (uconn *UConn) MarshalClientHello() error {
 		inner.supportedSignatureAlgorithms = uconn.HandshakeState.Hello.SupportedSignatureAlgorithms
 		inner.sessionId = uconn.HandshakeState.Hello.SessionId
 		inner.supportedCurves = uconn.HandshakeState.Hello.SupportedCurves
+		inner.alpnProtocols = uconn.HandshakeState.Hello.AlpnProtocols
+		if len(uconn.HandshakeState.Hello.CipherSuites) > 0 {
+			var innerSuites []uint16
+			fips := fips140tls.Required()
+			for _, id := range uconn.HandshakeState.Hello.CipherSuites {
+				if cipherSuiteTLS13ByID(id) == nil {
+					continue
+				}
+				if fips && !slices.Contains(defaultCipherSuitesTLS13FIPS, id) {
+					continue
+				}
+				innerSuites = append(innerSuites, id)
+			}
+			if len(innerSuites) > 0 {
+				inner.cipherSuites = innerSuites
+			}
+		}
 
 		ech.innerHello = inner
 
@@ -1123,12 +1142,18 @@ func (uconn *UConn) setTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []T
 		if uconn.quic != nil && effectiveMin < VersionTLS13 {
 			effectiveMin = VersionTLS13
 		}
-		if uconn.config.MinVersion == 0 || uconn.config.MinVersion < effectiveMin {
-			uconn.config.MinVersion = effectiveMin
+		if uconn.config.MinVersion != 0 && uconn.config.MinVersion > effectiveMin {
+			effectiveMin = uconn.config.MinVersion
 		}
-		if uconn.config.MaxVersion == 0 || uconn.config.MaxVersion > maxTLSVers {
-			uconn.config.MaxVersion = maxTLSVers
+		effectiveMax := maxTLSVers
+		if uconn.config.MaxVersion != 0 && uconn.config.MaxVersion < effectiveMax {
+			effectiveMax = uconn.config.MaxVersion
 		}
+		if effectiveMin > effectiveMax {
+			return fmt.Errorf("uTLS effective min version 0x%X exceeds max version 0x%X", effectiveMin, effectiveMax)
+		}
+		uconn.utls.minVersion = effectiveMin
+		uconn.utls.maxVersion = effectiveMax
 	}
 
 	return nil
@@ -1233,6 +1258,39 @@ type utlsConnExtraFields struct {
 	applicationSettingsCodepoint uint16
 
 	sessionController *sessionController
+
+	// Per-connection overrides derived from uTLS presets/extensions so shared
+	// *Config instances are never mutated in place.
+	minVersion    uint16
+	maxVersion    uint16
+	serverName    string
+	serverNameSet bool
+}
+
+func (c *Conn) effectiveServerName() string {
+	if c.utls.serverNameSet {
+		return c.utls.serverName
+	}
+	return c.config.ServerName
+}
+
+func (c *Conn) effectiveMaxSupportedVersion(isClient bool) uint16 {
+	v := c.config.maxSupportedVersion(isClient)
+	if c.utls.maxVersion != 0 && (v == 0 || v > c.utls.maxVersion) {
+		for _, cand := range supportedVersions {
+			if cand > c.utls.maxVersion {
+				continue
+			}
+			if c.utls.minVersion != 0 && cand < c.utls.minVersion {
+				continue
+			}
+			if c.config.isVersionSupported(isClient, cand) {
+				return cand
+			}
+		}
+		return 0
+	}
+	return v
 }
 
 // Read reads data from the connection.
@@ -1351,10 +1409,25 @@ func (c *UConn) handleRenegotiation() error {
 			return c.handshakeErr
 		}
 		c.HandshakeState.Hello.SessionTicket = nil
-		renegData := append([]byte(nil), c.clientFinished[:]...)
-		c.HandshakeState.Hello.SecureRenegotiation = renegData
+		c.HandshakeState.Hello.PskIdentities = nil
+		c.HandshakeState.Hello.PskBinders = nil
+		c.HandshakeState.Session = nil
+		c.sessionController.pskExtension = nil
+		c.sessionController.state = NoSession
+
+		var renegData []byte
+		if c.secureRenegotiation {
+			renegData = append([]byte(nil), c.clientFinished[:]...)
+			c.HandshakeState.Hello.SecureRenegotiation = renegData
+		} else {
+			c.HandshakeState.Hello.SecureRenegotiation = nil
+		}
 		renegExtFound := false
+		filteredExts := c.Extensions[:0]
 		for _, ext := range c.Extensions {
+			if _, isPSK := ext.(PreSharedKeyExtension); isPSK {
+				continue
+			}
 			switch ext := ext.(type) {
 			case *SessionTicketExtension:
 				ext.Ticket = nil
@@ -1364,8 +1437,10 @@ func (c *UConn) handleRenegotiation() error {
 				ext.RenegotiatedConnection = renegData
 				renegExtFound = true
 			}
+			filteredExts = append(filteredExts, ext)
 		}
-		if !renegExtFound && c.HandshakeState.Hello.SecureRenegotiationSupported {
+		c.Extensions = filteredExts
+		if !renegExtFound && c.secureRenegotiation {
 			// RFC 5746 §3.5: renegotiation ClientHello must carry renegotiation_info
 			// with client_verify_data and must not repeat TLS_EMPTY_RENEGOTIATION_INFO_SCSV.
 			filteredSuites := c.HandshakeState.Hello.CipherSuites[:0]
@@ -1382,10 +1457,6 @@ func (c *UConn) handleRenegotiation() error {
 			insertAt := len(c.Extensions)
 			for i, ext := range c.Extensions {
 				if _, ok := ext.(*UtlsPaddingExtension); ok {
-					insertAt = i
-					break
-				}
-				if _, ok := ext.(PreSharedKeyExtension); ok {
 					insertAt = i
 					break
 				}

@@ -201,7 +201,8 @@ func (e *SNIExtension) Write(b []byte) (int, error) {
 
 func (e *SNIExtension) writeToUConn(uc *UConn) error {
 	if len(uc.config.EncryptedClientHelloConfigList) == 0 { // with ech, e.ServerName is the outer public name and should not be copied
-		uc.config.ServerName = e.ServerName
+		uc.utls.serverName = e.ServerName
+		uc.utls.serverNameSet = true
 	}
 	hostName := hostnameInSNI(e.ServerName)
 	uc.HandshakeState.Hello.ServerName = hostName
@@ -331,7 +332,6 @@ func (e *SupportedCurvesExtension) Write(b []byte) (int, error) {
 }
 
 func (e *SupportedCurvesExtension) writeToUConn(uc *UConn) error {
-	uc.config.CurvePreferences = e.Curves
 	uc.HandshakeState.Hello.SupportedCurves = e.Curves
 	return nil
 }
@@ -612,7 +612,6 @@ type ALPNExtension struct {
 }
 
 func (e *ALPNExtension) writeToUConn(uc *UConn) error {
-	uc.config.NextProtos = e.AlpnProtocols
 	uc.HandshakeState.Hello.AlpnProtocols = e.AlpnProtocols
 	return nil
 }
@@ -1596,7 +1595,6 @@ type NPNExtension struct {
 }
 
 func (e *NPNExtension) writeToUConn(uc *UConn) error {
-	uc.config.NextProtos = e.NextProtos
 	uc.HandshakeState.Hello.NextProtoNeg = true
 	return nil
 }
@@ -1691,7 +1689,7 @@ func (e *RenegotiationInfoExtension) writeToUConn(uc *UConn) error {
 	// allows server-initiated renegotiation (mutating Config also breaks
 	// ExportKeyingMaterial and races on shared *Config).
 	uc.HandshakeState.Hello.SecureRenegotiationSupported = true
-	if uc.handshakes > 0 {
+	if uc.handshakes > 0 && uc.secureRenegotiation {
 		e.RenegotiatedConnection = uc.clientFinished[:]
 	}
 	return nil

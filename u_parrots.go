@@ -2905,7 +2905,7 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 		switch ext := e.(type) {
 		case *SNIExtension:
 			if ext.ServerName == "" {
-				ext.ServerName = uconn.config.ServerName
+				ext.ServerName = uconn.effectiveServerName()
 			}
 			if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
 				ext.ServerName = string(ech.config.PublicName)

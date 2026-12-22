@@ -353,14 +353,9 @@ func (e *FakePreSharedKeyExtension) InitializeByUtls(session *SessionState, earl
 }
 
 func (e *FakePreSharedKeyExtension) writeToUConn(uc *UConn) error {
-	if uc.config.ClientSessionCache == nil {
-		return nil // don't write the extension if there is no session cache
-	}
-	if session, ok := uc.config.ClientSessionCache.Get(uc.clientSessionCacheKey()); !ok || session == nil {
-		return nil // don't write the extension if there is no session cache available for this session
-	}
-	uc.HandshakeState.Hello.PskIdentities = e.Identities
-	uc.HandshakeState.Hello.PskBinders = e.Binders
+	// FakePreSharedKeyExtension only writes synthetic wire bytes in Read() and
+	// never loads a real resumption session; leave Hello.PskIdentities empty so
+	// TLS 1.3 HelloRetryRequest is not rejected as an unsupported PSK re-bind.
 	return nil
 }
 

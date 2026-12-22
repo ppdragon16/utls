@@ -130,7 +130,7 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 		clear(prkBuf[:])
 		if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.random[len(hs.serverHello.random)-8:]) == 1 {
 			hs.hello = hs.echContext.innerHello
-			c.serverName = c.config.ServerName
+			c.serverName = c.effectiveServerName()
 			PooledHashPut(hs.transcript)
 			hs.transcript = hs.echContext.innerTranscript
 			hs.echContext.innerTranscript = nil
@@ -360,7 +360,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			clear(prkBuf[:])
 			if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.encryptedClientHello) == 1 {
 				hello = hs.echContext.innerHello
-				c.serverName = c.config.ServerName
+				c.serverName = c.effectiveServerName()
 				isInnerHello = true
 				c.echAccepted = true
 			}

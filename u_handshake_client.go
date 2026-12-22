@@ -303,7 +303,8 @@ func (c *Conn) makeECHClientContext() (*echClientContext, error) {
 func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 	config := c.config
 
-	if len(config.ServerName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
+	serverName := c.effectiveServerName()
+	if len(serverName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
 		return nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 
@@ -331,7 +332,7 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 		random:               make([]byte, 32),
 		ocspStapling:         true,
 		scts:                 true,
-		serverName:           hostnameInSNI(config.ServerName),
+		serverName:           hostnameInSNI(serverName),
 		alpnProtocols:        config.NextProtos,
 		supportedVersions:    supportedVersions,
 		encryptedClientHello: []byte{1}, // indicate inner hello
@@ -372,8 +373,9 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClientHelloMsg, *echClientContext, error) {
 	config := c.config
 
+	serverName := c.effectiveServerName()
 	// [UTLS SECTION START]
-	if len(config.ServerName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
+	if len(serverName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
 		return nil, nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 	// [UTLS SECTION END]
@@ -427,7 +429,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		Ems:                          true,
 		OcspStapling:                 true,
 		Scts:                         true,
-		ServerName:                   hostnameInSNI(config.ServerName),
+		ServerName:                   hostnameInSNI(serverName),
 		SupportedCurves:              supportedCurves,
 		SecureRenegotiationSupported: true,
 		AlpnProtocols:                config.NextProtos,
@@ -501,7 +503,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	// [uTLS section begins]
 	// don't make new ClientHello, use hs.hello
 	// preserve the checks from beginning and end of makeClientHello()
-	if len(c.config.ServerName) == 0 && !c.config.InsecureSkipVerify && len(c.config.InsecureServerNameToVerify) == 0 {
+	if len(c.effectiveServerName()) == 0 && !c.config.InsecureSkipVerify && len(c.config.InsecureServerNameToVerify) == 0 {
 		return errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 
@@ -629,7 +631,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	// If we are negotiating a protocol version that's lower than what we
 	// support, check for the server downgrade canaries.
 	// See RFC 8446, Section 4.1.3.
-	maxVers := c.config.maxSupportedVersion(roleClient)
+	maxVers := c.effectiveMaxSupportedVersion(roleClient)
 	tls12Downgrade := string(serverHello.random[24:]) == downgradeCanaryTLS12
 	tls11Downgrade := string(serverHello.random[24:]) == downgradeCanaryTLS11
 	if maxVers == VersionTLS13 && c.vers <= VersionTLS12 && (tls12Downgrade || tls11Downgrade) ||
