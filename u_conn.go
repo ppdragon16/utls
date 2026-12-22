@@ -77,6 +77,7 @@ type UConn struct {
 	suite13Val          PubCipherSuiteTLS13
 	sessionCtrlVal      sessionController
 	keyShareKeysVal     KeySharePrivateKeys
+	randBuf             [64 + 2*ssl_grease_last_index]byte
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -651,7 +652,10 @@ func extensionWireID(ext TLSExtension) (uint16, bool) {
 }
 
 func (uconn *UConn) extensionsList() []uint16 {
-	outerExts := make([]uint16, 0, len(uconn.Extensions))
+	return uconn.extensionsListAppend(make([]uint16, 0, len(uconn.Extensions)))
+}
+
+func (uconn *UConn) extensionsListAppend(outerExts []uint16) []uint16 {
 	if len(uconn.Extensions) == 0 {
 		return outerExts
 	}
@@ -698,7 +702,8 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		encapKey = ech.encapsulatedKey
 	}
 
-	encodedInner, err := encodeInnerClientHelloReorderOuterExts(inner, int(ech.config.MaxNameLength), uconn.extensionsList())
+	var outerExtsBuf [32]uint16
+	encodedInner, err := encodeInnerClientHelloReorderOuterExts(inner, int(ech.config.MaxNameLength), uconn.extensionsListAppend(outerExtsBuf[:0]))
 	if err != nil {
 		return err
 	}

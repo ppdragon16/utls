@@ -28,7 +28,10 @@ type hkdfKDF struct {
 
 func (kdf *hkdfKDF) labeledExtractInto(dst, sid, salt []byte, label string, inputKey []byte) []byte {
 	buf := hkdf.GetBufOrMake(7 + len(sid) + len(label) + len(inputKey))
-	defer hkdf.PutBufIfSet(buf)
+	defer func() {
+		clear(buf)
+		hkdf.PutBufIfSet(buf)
+	}()
 	labeledIKM := buf[:0]
 	labeledIKM = append(labeledIKM, "HPKE-v1"...)
 	labeledIKM = append(labeledIKM, sid...)
@@ -43,7 +46,10 @@ func (kdf *hkdfKDF) LabeledExtract(sid []byte, salt []byte, label string, inputK
 
 func (kdf *hkdfKDF) labeledExpandInto(dst, suiteID, randomKey []byte, label string, info []byte, length uint16) []byte {
 	buf := hkdf.GetBufOrMake(2 + 7 + len(suiteID) + len(label) + len(info))
-	defer hkdf.PutBufIfSet(buf)
+	defer func() {
+		clear(buf)
+		hkdf.PutBufIfSet(buf)
+	}()
 	labeledInfo := buf[:0]
 	labeledInfo = byteorder.BEAppendUint16(labeledInfo, length)
 	labeledInfo = append(labeledInfo, "HPKE-v1"...)

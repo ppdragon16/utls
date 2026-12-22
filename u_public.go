@@ -678,9 +678,13 @@ func (fh *finishedHash) getPublicObj() FinishedHash {
 	if fh == nil {
 		return FinishedHash{}
 	} else {
+		server := fh.server
+		if server == nil {
+			server = fh.client
+		}
 		res := FinishedHash{
 			Client:    fh.client,
-			Server:    fh.server,
+			Server:    server,
 			ClientMD5: fh.clientMD5,
 			ServerMD5: fh.serverMD5,
 			Buffer:    fh.buffer,

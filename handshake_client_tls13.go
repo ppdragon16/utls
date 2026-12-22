@@ -117,13 +117,15 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 		confTranscript.Write(echConfirmZero8[:])
 		confTranscript.Write(hs.serverHello.original[38:])
 		var prkBuf [64]byte
+		var confirmBuf [8]byte
 		prk := hkdf.ExtractInto(hs.suite.hash, prkBuf[:0], hs.echContext.innerHello.random, nil)
-		acceptConfirmation := hkdf.ExpandTLS13LabelFromTranscript(
+		acceptConfirmation := hkdf.ExpandTLS13LabelFromTranscriptInto(
 			hs.suite.hash,
+			confirmBuf[:],
 			prk,
 			"ech accept confirmation",
 			confTranscript,
-			8)
+		)
 		PooledHashPut(confTranscript)
 		clear(prkBuf[:])
 		if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.random[len(hs.serverHello.random)-8:]) == 1 {
@@ -270,6 +272,40 @@ func (hs *clientHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
 	return hs.c.writeChangeCipherRecord()
 }
 
+// findServerHelloExtensionPayload locates the byte range [start, end) of the
+// extension payload for targetExt in a marshaled ServerHello/HelloRetryRequest.
+func findServerHelloExtensionPayload(raw []byte, targetExt uint16) (start, end int, ok bool) {
+	// 4B handshake header + 2B vers + 32B random = 38 bytes before session_id length.
+	if len(raw) < 39 {
+		return 0, 0, false
+	}
+	pos := 38
+	sessLen := int(raw[pos])
+	pos += 1 + sessLen + 2 + 1 // session_id + cipher_suite(2) + compression_method(1)
+	if pos+2 > len(raw) {
+		return 0, 0, false
+	}
+	extsLen := int(raw[pos])<<8 | int(raw[pos+1])
+	pos += 2
+	extsEnd := pos + extsLen
+	if extsEnd > len(raw) {
+		return 0, 0, false
+	}
+	for pos+4 <= extsEnd {
+		extType := uint16(raw[pos])<<8 | uint16(raw[pos+1])
+		extLen := int(raw[pos+2])<<8 | int(raw[pos+3])
+		pos += 4
+		if pos+extLen > extsEnd {
+			return 0, 0, false
+		}
+		if extType == targetExt {
+			return pos, pos + extLen, true
+		}
+		pos += extLen
+	}
+	return 0, 0, false
+}
+
 // processHelloRetryRequest handles the HRR in hs.serverHello, modifies and
 // resends hs.hello, and reads the new ServerHello into hs.serverHello.
 func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
@@ -302,22 +338,23 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			}
 
 			confTranscript := cloneHash(hs.echContext.innerTranscript, hs.suite.hash)
-			hrrBuf := hkdf.GetBufOrMake(len(hs.serverHello.original))
-			hrrHello := hrrBuf[:len(hs.serverHello.original)]
-			copy(hrrHello, hs.serverHello.original)
-			if idx := bytes.Index(hrrHello, hs.serverHello.encryptedClientHello); idx >= 0 {
-				clear(hrrHello[idx : idx+len(hs.serverHello.encryptedClientHello)])
+			orig := hs.serverHello.original
+			if start, end, ok := findServerHelloExtensionPayload(orig, extensionEncryptedClientHello); ok && end-start == 8 {
+				confTranscript.Write(orig[:start])
+				confTranscript.Write(echConfirmZero8[:])
+				confTranscript.Write(orig[end:])
+			} else {
+				confTranscript.Write(orig)
 			}
-			confTranscript.Write(hrrHello)
-			hkdf.PutBufIfSet(hrrBuf)
 			var prkBuf [64]byte
+			var confirmBuf [8]byte
 			prk := hkdf.ExtractInto(hs.suite.hash, prkBuf[:0], hs.echContext.innerHello.random, nil)
-			acceptConfirmation := hkdf.ExpandTLS13LabelFromTranscript(
+			acceptConfirmation := hkdf.ExpandTLS13LabelFromTranscriptInto(
 				hs.suite.hash,
+				confirmBuf[:],
 				prk,
 				"hrr ech accept confirmation",
 				confTranscript,
-				8,
 			)
 			PooledHashPut(confTranscript)
 			clear(prkBuf[:])

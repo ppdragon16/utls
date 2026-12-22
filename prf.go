@@ -9,8 +9,6 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/sha1"
-	"crypto/sha256"
-	"crypto/sha512"
 	"errors"
 	"fmt"
 	"hash"
@@ -56,14 +54,20 @@ func prf10(secret []byte, label string, seed []byte, keyLen int) []byte {
 	hashMD5 := md5.New
 
 	labelAndSeed := hkdf.GetBufOrMake(len(label) + len(seed))
-	defer hkdf.PutBufIfSet(labelAndSeed)
+	defer func() {
+		clear(labelAndSeed)
+		hkdf.PutBufIfSet(labelAndSeed)
+	}()
 	copy(labelAndSeed, label)
 	copy(labelAndSeed[len(label):], seed)
 
 	s1, s2 := splitPreMasterSecret(secret)
 	pHash(result, s1, labelAndSeed, hashMD5)
 	result2 := hkdf.GetBufOrMake(len(result))
-	defer hkdf.PutBufIfSet(result2)
+	defer func() {
+		clear(result2)
+		hkdf.PutBufIfSet(result2)
+	}()
 	pHash(result2, s2, labelAndSeed, hashSHA1)
 
 	for i, b := range result2 {
@@ -73,10 +77,10 @@ func prf10(secret []byte, label string, seed []byte, keyLen int) []byte {
 	return result
 }
 
-// prf12 implements the TLS 1.2 pseudo-random function, as defined in RFC 5246, Section 5.
-func prf12(hashFunc func() hash.Hash) prfFunc {
+// prf12ByHash implements the TLS 1.2 PRF using pooled hkdfState for SHA-256/SHA-384.
+func prf12ByHash(h crypto.Hash) prfFunc {
 	return func(secret []byte, label string, seed []byte, keyLen int) []byte {
-		return tls12.PRF(hashFunc, secret, label, seed, keyLen)
+		return tls12.PRFByHash(h, secret, label, seed, keyLen)
 	}
 }
 
@@ -97,9 +101,9 @@ func prfAndHashForVersion(version uint16, suite *cipherSuite) (prfFunc, crypto.H
 		return prf10, crypto.Hash(0)
 	case VersionTLS12:
 		if suite.flags&suiteSHA384 != 0 {
-			return prf12(sha512.New384), crypto.SHA384
+			return prf12ByHash(crypto.SHA384), crypto.SHA384
 		}
-		return prf12(sha256.New), crypto.SHA256
+		return prf12ByHash(crypto.SHA256), crypto.SHA256
 	default:
 		panic("unknown version")
 	}
@@ -127,7 +131,7 @@ func extMasterFromPreMasterSecret(version uint16, suite *cipherSuite, preMasterS
 	if version == VersionTLS12 {
 		// Use the FIPS 140-3 module only for TLS 1.2 with EMS, which is the
 		// only TLS 1.0-1.2 approved mode per IG D.Q.
-		return tls12.MasterSecret(hash.New, preMasterSecret, transcript)
+		return tls12.MasterSecretByHash(hash, preMasterSecret, transcript)
 	}
 	return prf(preMasterSecret, extendedMasterSecretLabel, transcript, masterSecretLength)
 }
@@ -164,7 +168,8 @@ func newFinishedHash(version uint16, cipherSuite *cipherSuite) finishedHash {
 
 	prf, hash := prfAndHashForVersion(version, cipherSuite)
 	if hash != 0 {
-		return finishedHash{hash.New(), hash.New(), nil, nil, buffer, version, prf}
+		// TLS 1.2 only ever reads h.client; avoid maintaining and hashing a duplicate h.server.
+		return finishedHash{hash.New(), nil, nil, nil, buffer, version, prf}
 	}
 
 	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, prf}
@@ -189,7 +194,9 @@ type finishedHash struct {
 
 func (h *finishedHash) Write(msg []byte) (n int, err error) {
 	h.client.Write(msg)
-	h.server.Write(msg)
+	if h.server != nil {
+		h.server.Write(msg)
+	}
 
 	if h.version < VersionTLS12 {
 		h.clientMD5.Write(msg)

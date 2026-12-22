@@ -2859,7 +2859,7 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 	if needSessionID {
 		totalRand += 32
 	}
-	randBuf := make([]byte, totalRand)
+	randBuf := uconn.randBuf[:totalRand]
 	if _, err = io.ReadFull(uconn.config.rand(), randBuf); err != nil {
 		return errors.New("tls: short read from Rand: " + err.Error())
 	}

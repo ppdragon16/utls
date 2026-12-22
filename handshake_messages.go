@@ -234,7 +234,8 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			canCompressOuter := func(extID uint16) bool {
 				return echInner && (outerExts == nil || slices.Contains(outerExts, extID))
 			}
-			var echOuterExts []uint16
+			var echOuterExtsBuf [16]uint16
+			echOuterExts := echOuterExtsBuf[:0]
 			if m.ocspStapling {
 				// RFC 4366, Section 3.6
 				if canCompressOuter(extensionStatusRequest) {
@@ -372,15 +373,13 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			// [uTLS SECTION BEGIN]
 			// reorder OuterExtensions according to their order in the spec
 			if echInner && outerExts != nil {
-				echOuterExtsReordered := slices.Collect(func(yield func(uint16) bool) {
-					for _, ext := range outerExts {
-						if slices.Contains(echOuterExts, ext) {
-							if !yield(ext) {
-								return
-							}
-						}
+				var reorderedBuf [16]uint16
+				echOuterExtsReordered := reorderedBuf[:0]
+				for _, ext := range outerExts {
+					if slices.Contains(echOuterExts, ext) {
+						echOuterExtsReordered = append(echOuterExtsReordered, ext)
 					}
-				})
+				}
 				echOuterExts = echOuterExtsReordered
 			}
 			// [uTLS SECTION END]

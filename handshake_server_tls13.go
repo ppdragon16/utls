@@ -585,13 +585,16 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) 
 		if err := transcriptMsg(helloRetryRequest, confTranscript); err != nil {
 			return nil, err
 		}
-		acceptConfirmation := tls13.ExpandLabel(
+		var prkBuf [64]byte
+		prk := hkdf.ExtractInto(hs.suite.hash, prkBuf[:0], hs.clientHello.random, nil)
+		hkdf.ExpandTLS13LabelFromTranscriptInto(
 			hs.suite.hash,
-			hkdf.Extract(hs.suite.hash, hs.clientHello.random, nil),
+			helloRetryRequest.encryptedClientHello,
+			prk,
 			"hrr ech accept confirmation",
-			confTranscript.Sum(nil),
-			8)
-		helloRetryRequest.encryptedClientHello = acceptConfirmation
+			confTranscript,
+		)
+		clear(prkBuf[:])
 	}
 
 	if _, err := hs.c.writeHandshakeRecord(helloRetryRequest, hs.transcript); err != nil {
@@ -749,13 +752,16 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 			return err
 		}
 		// compute the acceptance message
-		acceptConfirmation := tls13.ExpandLabel(
+		var prkBuf [64]byte
+		prk := hkdf.ExtractInto(hs.suite.hash, prkBuf[:0], hs.clientHello.random, nil)
+		hkdf.ExpandTLS13LabelFromTranscriptInto(
 			hs.suite.hash,
-			hkdf.Extract(hs.suite.hash, hs.clientHello.random, nil),
+			hs.hello.random[32-8:],
+			prk,
 			"ech accept confirmation",
-			echTranscript.Sum(nil),
-			8)
-		copy(hs.hello.random[32-8:], acceptConfirmation)
+			echTranscript,
+		)
+		clear(prkBuf[:])
 	}
 
 	if err := transcriptMsg(hs.clientHello, hs.transcript); err != nil {

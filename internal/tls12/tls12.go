@@ -5,6 +5,7 @@
 package tls12
 
 import (
+	"crypto"
 	"crypto/hmac"
 	"hash"
 
@@ -15,12 +16,34 @@ import (
 // Section 5 and allowed by SP 800-135, Revision 1, Section 4.2.2.
 func PRF(hash func() hash.Hash, secret []byte, label string, seed []byte, keyLen int) []byte {
 	labelAndSeed := hkdf.GetBufOrMake(len(label) + len(seed))
-	defer hkdf.PutBufIfSet(labelAndSeed)
+	defer func() {
+		clear(labelAndSeed)
+		hkdf.PutBufIfSet(labelAndSeed)
+	}()
 	copy(labelAndSeed, label)
 	copy(labelAndSeed[len(label):], seed)
 
 	result := make([]byte, keyLen)
 	pHash(hash, result, secret, labelAndSeed)
+	return result
+}
+
+// PRFByHash implements the TLS 1.2 PRF using a pooled hkdfState when h is
+// SHA-256 or SHA-384, eliminating per-call hmac.New/hash allocations.
+func PRFByHash(h crypto.Hash, secret []byte, label string, seed []byte, keyLen int) []byte {
+	if h != crypto.SHA256 && h != crypto.SHA384 {
+		return PRF(h.New, secret, label, seed, keyLen)
+	}
+	labelAndSeed := hkdf.GetBufOrMake(len(label) + len(seed))
+	defer func() {
+		clear(labelAndSeed)
+		hkdf.PutBufIfSet(labelAndSeed)
+	}()
+	copy(labelAndSeed, label)
+	copy(labelAndSeed[len(label):], seed)
+
+	result := make([]byte, keyLen)
+	hkdf.TLS12PHash(h, result, secret, labelAndSeed)
 	return result
 }
 
@@ -69,4 +92,10 @@ func MasterSecret(hash func() hash.Hash, preMasterSecret, transcript []byte) []b
 	// [uTLS SECTION END]
 
 	return PRF(hash, preMasterSecret, extendedMasterSecretLabel, transcript, masterSecretLength)
+}
+
+// MasterSecretByHash is like MasterSecret but uses the pooled PRFByHash path
+// for SHA-256 and SHA-384.
+func MasterSecretByHash(h crypto.Hash, preMasterSecret, transcript []byte) []byte {
+	return PRFByHash(h, preMasterSecret, extendedMasterSecretLabel, transcript, masterSecretLength)
 }

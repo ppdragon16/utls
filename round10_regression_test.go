@@ -306,3 +306,55 @@ func TestQUICRejectsTLS12AndPresetDoesNotDowngradeMinVersion(t *testing.T) {
 	_ = context.Background()
 	_ = bytes.Equal
 }
+
+func TestFindServerHelloExtensionPayloadSkipsMatchingSessionID(t *testing.T) {
+	confirm := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	// Put identical 8 bytes inside sessionId so bytes.Index would pick the wrong offset.
+	hrr := &serverHelloMsg{
+		vers:                 VersionTLS12,
+		random:               helloRetryRequestRandom,
+		sessionId:            append(append([]byte{}, confirm...), confirm...),
+		cipherSuite:          TLS_AES_128_GCM_SHA256,
+		supportedVersion:     VersionTLS13,
+		selectedGroup:        X25519,
+		encryptedClientHello: confirm,
+	}
+	raw, err := hrr.marshal()
+	if err != nil {
+		t.Fatalf("marshal HRR: %v", err)
+	}
+	start, end, ok := findServerHelloExtensionPayload(raw, extensionEncryptedClientHello)
+	if !ok || end-start != 8 {
+		t.Fatalf("findServerHelloExtensionPayload = (%d, %d, %v), want 8-byte payload", start, end, ok)
+	}
+	if !bytes.Equal(raw[start:end], confirm) {
+		t.Fatalf("payload mismatch: got %x, want %x", raw[start:end], confirm)
+	}
+	if start < 38+1+len(hrr.sessionId) {
+		t.Fatalf("offset %d landed inside session_id instead of ECH extension", start)
+	}
+}
+
+func TestUQUICClientCopiesEnableSessionEventsAndStoresSession(t *testing.T) {
+	cache := NewLRUClientSessionCache(4)
+	qconn := UQUICClient(&QUICConfig{
+		TLSConfig: &Config{
+			ServerName:         "example.com",
+			MinVersion:         VersionTLS13,
+			ClientSessionCache: cache,
+		},
+		EnableSessionEvents: true,
+	}, HelloChrome_133)
+	if !qconn.conn.quic.enableSessionEvents {
+		t.Fatal("UQUICClient did not copy EnableSessionEvents")
+	}
+	sess := &SessionState{version: VersionTLS13, ticket: []byte("tok")}
+	if err := qconn.StoreSession(sess); err != nil {
+		t.Fatalf("StoreSession: %v", err)
+	}
+	got, ok := cache.Get(qconn.conn.clientSessionCacheKey())
+	if !ok || got == nil || !bytes.Equal(got.session.ticket, []byte("tok")) {
+		t.Fatalf("stored session missing from cache")
+	}
+	_ = qconn.Close()
+}

@@ -5,9 +5,9 @@
 package tls
 
 import (
+	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
@@ -15,6 +15,7 @@ import (
 	"io"
 
 	"github.com/refraction-networking/utls/cryptobyte"
+	"github.com/refraction-networking/utls/internal/hkdf"
 )
 
 // A SessionState is a resumable session.
@@ -344,9 +345,7 @@ func (c *Config) encryptTicket(state []byte, ticketKeys []ticketKey) ([]byte, er
 	}
 	cipher.NewCTR(block, iv).XORKeyStream(ciphertext, state)
 
-	mac := hmac.New(sha256.New, key.hmacKey[:])
-	mac.Write(authenticated)
-	mac.Sum(macBytes[:0])
+	hkdf.HMACInto(crypto.SHA256, macBytes[:0], key.hmacKey[:], authenticated)
 
 	return encrypted, nil
 }
@@ -378,10 +377,9 @@ func (c *Config) decryptTicket(encrypted []byte, ticketKeys []ticketKey) []byte 
 	authenticated := encrypted[:len(encrypted)-sha256.Size]
 	macBytes := encrypted[len(encrypted)-sha256.Size:]
 
+	var expectedBuf [sha256.Size]byte
 	for _, key := range ticketKeys {
-		mac := hmac.New(sha256.New, key.hmacKey[:])
-		mac.Write(authenticated)
-		expected := mac.Sum(nil)
+		expected := hkdf.HMACInto(crypto.SHA256, expectedBuf[:0], key.hmacKey[:], authenticated)
 
 		if subtle.ConstantTimeCompare(macBytes, expected) != 1 {
 			continue

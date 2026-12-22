@@ -345,17 +345,66 @@ func ExpandTLS13Label(h crypto.Hash, secret []byte, label string, context []byte
 	return out
 }
 
-// ExpandTLS13LabelFromTranscript computes HKDF-Expand-Label(secret, label,
-// transcript.Sum(), length) without allocating a slice for transcript.Sum().
-func ExpandTLS13LabelFromTranscript(h crypto.Hash, secret []byte, label string, transcript fips140.Hash, length int) []byte {
+// ExpandTLS13LabelFromTranscriptInto computes HKDF-Expand-Label(secret, label,
+// transcript.Sum(), len(dst)) directly into dst with 0 heap allocations.
+func ExpandTLS13LabelFromTranscriptInto(h crypto.Hash, dst, secret []byte, label string, transcript fips140.Hash) []byte {
 	kind := hashKindForHash(h)
 	st := getState(kind)
 	ctx := transcript.Sum(st.digest[:0])
-	info := buildTLS13Label(st, label, ctx, length)
-	out := make([]byte, length)
-	st.expandInto(kind, secret, info, out)
+	info := buildTLS13Label(st, label, ctx, len(dst))
+	st.expandInto(kind, secret, info, dst)
 	putState(st, kind)
-	return out
+	return dst
+}
+
+// ExpandTLS13LabelFromTranscript computes HKDF-Expand-Label(secret, label,
+// transcript.Sum(), length) without allocating a slice for transcript.Sum().
+func ExpandTLS13LabelFromTranscript(h crypto.Hash, secret []byte, label string, transcript fips140.Hash, length int) []byte {
+	return ExpandTLS13LabelFromTranscriptInto(h, make([]byte, length), secret, label, transcript)
+}
+
+// TLS12PHash implements TLS 1.2 P_hash (RFC 5246, Section 5) using a single
+// pooled hkdfState and one HMAC key schedule initialization (0 allocations).
+func TLS12PHash(h crypto.Hash, result, secret, seed []byte) {
+	if len(result) == 0 {
+		return
+	}
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+	blockSize := kind.blockSize()
+
+	st := getState(kind)
+	st.initKey(secret, blockSize)
+
+	// A(1) = HMAC(secret, seed)
+	a := st.prev[:hashLen]
+	st.hmacWithKeyInto(kind, seed, a)
+
+	for len(result) > 0 {
+		// P_hash chunk = HMAC(secret, A(i) || seed)
+		st.h.Reset()
+		st.h.Write(st.ipad[:blockSize])
+		st.h.Write(a)
+		st.h.Write(seed)
+		innerSum := st.h.Sum(st.digest[:0])
+
+		st.h.Reset()
+		st.h.Write(st.opad[:blockSize])
+		st.h.Write(innerSum)
+		chunk := st.h.Sum(st.scratch[:0])
+
+		n := copy(result, chunk)
+		result = result[n:]
+		if len(result) == 0 {
+			break
+		}
+
+		// A(i+1) = HMAC(secret, A(i))
+		st.hmacWithKeyInto(kind, a, st.transcriptBuf[:hashLen])
+		copy(a, st.transcriptBuf[:hashLen])
+	}
+
+	putState(st, kind)
 }
 
 // ExpandTLS13Exporter computes HKDF-Expand-Label(secret, "exporter", H(context), length)

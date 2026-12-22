@@ -140,7 +140,8 @@ func hashForServerKeyExchange(sigType uint8, hashFunc crypto.Hash, version uint1
 		return signed
 	}
 	if version >= VersionTLS12 {
-		h := hashFunc.New()
+		h := PooledHashNew(hashFunc)
+		defer PooledHashPut(h)
 		for _, slice := range slices {
 			h.Write(slice)
 		}

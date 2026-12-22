@@ -429,7 +429,8 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		AlpnProtocols:                config.NextProtos,
 		defaultBytes:                 [2]uint8{compressionNone, pointFormatUncompressed},
 	}
-	hello.SupportedVersions = config.appendSupportedVersions(hello.defaultVersions[:0], roleClient)
+	sv := config.appendSupportedVersions(hello.defaultVersions[:0], roleClient)
+	hello.SupportedVersions = sv[:len(sv):len(sv)]
 	hello.CompressionMethods = hello.defaultBytes[0:1:1]
 	hello.SupportedPoints = hello.defaultBytes[1:2:2]
 
@@ -754,7 +755,8 @@ func (c *UConn) echTranscriptMsg(outer *clientHelloMsg, echCtx *echClientContext
 	// See https://github.com/refraction-networking/utls/blob/e430876b1d82fdf582efc57f3992d448e7ab3d8a/ech.go#L276-L283
 	encodedInner := echCtx.encodedInner
 	if encodedInner == nil {
-		encodedInner, err = encodeInnerClientHelloReorderOuterExts(echCtx.innerHello, int(echCtx.config.MaxNameLength), c.extensionsList())
+		var outerExtsBuf [32]uint16
+		encodedInner, err = encodeInnerClientHelloReorderOuterExts(echCtx.innerHello, int(echCtx.config.MaxNameLength), c.extensionsListAppend(outerExtsBuf[:0]))
 		if err != nil {
 			return err
 		}
