@@ -116,6 +116,20 @@ func prfForVersion(version uint16, suite *cipherSuite) prfFunc {
 	return prf
 }
 
+func evalPRF(version uint16, suite *cipherSuite, secret []byte, label string, seed []byte, keyLen int) []byte {
+	switch version {
+	case VersionTLS10, VersionTLS11:
+		return prf10(secret, label, seed, keyLen)
+	case VersionTLS12:
+		if suite.flags&suiteSHA384 != 0 {
+			return tls12.PRFByHash(crypto.SHA384, secret, label, seed, keyLen)
+		}
+		return tls12.PRFByHash(crypto.SHA256, secret, label, seed, keyLen)
+	default:
+		panic("unknown version")
+	}
+}
+
 // masterFromPreMasterSecret generates the master secret from the pre-master
 // secret. See RFC 5246, Section 8.1.
 func masterFromPreMasterSecret(version uint16, suite *cipherSuite, preMasterSecret, clientRandom, serverRandom []byte) []byte {
@@ -131,7 +145,7 @@ func masterFromPreMasterSecret(version uint16, suite *cipherSuite, preMasterSecr
 		seed = append(seed, serverRandom...)
 	}
 
-	return prfForVersion(version, suite)(preMasterSecret, masterSecretLabel, seed, masterSecretLength)
+	return evalPRF(version, suite, preMasterSecret, masterSecretLabel, seed, masterSecretLength)
 }
 
 // extMasterFromPreMasterSecret generates the extended master secret from the
@@ -163,7 +177,7 @@ func keysFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clie
 	}
 
 	n := 2*macLen + 2*keyLen + 2*ivLen
-	keyMaterial := prfForVersion(version, suite)(masterSecret, keyExpansionLabel, seed, n)
+	keyMaterial := evalPRF(version, suite, masterSecret, keyExpansionLabel, seed, n)
 	clientMAC = keyMaterial[:macLen]
 	keyMaterial = keyMaterial[macLen:]
 	serverMAC = keyMaterial[:macLen]
@@ -187,10 +201,10 @@ func newFinishedHash(version uint16, cipherSuite *cipherSuite) finishedHash {
 	prf, hash := prfAndHashForVersion(version, cipherSuite)
 	if hash != 0 {
 		// TLS 1.2 only ever reads h.client; avoid maintaining and hashing a duplicate h.server.
-		return finishedHash{hash.New(), nil, nil, nil, buffer, version, prf}
+		return finishedHash{hash.New(), nil, nil, nil, buffer, version, hash, prf}
 	}
 
-	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, prf}
+	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, 0, prf}
 }
 
 // A finishedHash calculates the hash of a set of handshake messages suitable
@@ -207,6 +221,7 @@ type finishedHash struct {
 	buffer []byte
 
 	version uint16
+	hash    crypto.Hash
 	prf     prfFunc
 }
 
@@ -249,15 +264,31 @@ func (h finishedHash) appendSum(dst []byte) []byte {
 // clientSum returns the contents of the verify_data member of a client's
 // Finished message.
 func (h finishedHash) clientSum(masterSecret []byte) []byte {
-	var sumBuf [48]byte
-	return h.prf(masterSecret, clientFinishedLabel, h.appendSum(sumBuf[:0]), finishedVerifyLength)
+	sumBuf := digest64Pool.Get().(*[64]byte)
+	sum := h.appendSum(sumBuf[:0])
+	var out []byte
+	if h.hash != 0 {
+		out = tls12.PRFByHash(h.hash, masterSecret, clientFinishedLabel, sum, finishedVerifyLength)
+	} else {
+		out = h.prf(masterSecret, clientFinishedLabel, sum, finishedVerifyLength)
+	}
+	digest64Pool.Put(sumBuf)
+	return out
 }
 
 // serverSum returns the contents of the verify_data member of a server's
 // Finished message.
 func (h finishedHash) serverSum(masterSecret []byte) []byte {
-	var sumBuf [48]byte
-	return h.prf(masterSecret, serverFinishedLabel, h.appendSum(sumBuf[:0]), finishedVerifyLength)
+	sumBuf := digest64Pool.Get().(*[64]byte)
+	sum := h.appendSum(sumBuf[:0])
+	var out []byte
+	if h.hash != 0 {
+		out = tls12.PRFByHash(h.hash, masterSecret, serverFinishedLabel, sum, finishedVerifyLength)
+	} else {
+		out = h.prf(masterSecret, serverFinishedLabel, sum, finishedVerifyLength)
+	}
+	digest64Pool.Put(sumBuf)
+	return out
 }
 
 // hashForClientCertificate returns the handshake messages so far, pre-hashed if

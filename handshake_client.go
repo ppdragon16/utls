@@ -249,7 +249,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 			return nil, nil, nil, err
 		}
 		ech.kdfID, ech.aeadID = suite.KDFID, suite.AEADID
-		info := append([]byte("tls ech\x00"), ech.config.raw...)
+		var infoBuf [256]byte
+		info := append(infoBuf[:0], "tls ech\x00"...)
+		info = append(info, ech.config.raw...)
 		ech.encapsulatedKey, ech.hpkeContext, err = hpke.SetupSender(ech.config.KemID, suite.KDFID, suite.AEADID, echPK, info)
 		if err != nil {
 			return nil, nil, nil, err
@@ -877,7 +879,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 		signed := hs.finishedHash.hashForClientCertificate(sigType, sigHash)
 		signOpts := crypto.SignerOpts(sigHash)
 		if sigType == signatureRSAPSS {
-			signOpts = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: sigHash}
+			signOpts = pssOptionsForHash(sigHash)
 		}
 		certVerify.signature, err = key.Sign(c.config.rand(), signed, signOpts)
 		if err != nil {

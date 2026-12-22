@@ -232,7 +232,7 @@ func (ka *ecdheKeyAgreement) generateServerKeyExchange(config *Config, cert *Cer
 
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
-		signOpts = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: sigHash}
+		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := priv.Sign(config.rand(), signed, signOpts)
 	if err != nil {

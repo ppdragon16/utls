@@ -50,4 +50,33 @@ func TestHKDFAllocBudget(t *testing.T) {
 	}); allocs > 3 {
 		t.Errorf("ExpandTLS13ThreeLabelsFromTranscript allocs = %.1f, want <= 3", allocs)
 	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		var out [48]byte
+		var seed [64]byte
+		TLS12PHashLabel(crypto.SHA256, out[:], secret, "master secret", seed[:])
+	}); allocs > 0 {
+		t.Errorf("TLS12PHashLabel allocs = %.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		var dst [32]byte
+		var sid [10]byte
+		var ikm [32]byte
+		_ = HPKELabeledExtractInto(crypto.SHA256, dst[:0], sid[:], nil, "secret", ikm[:])
+	}); allocs > 0 {
+		t.Errorf("HPKELabeledExtractInto allocs = %.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		var dst [32]byte
+		var sid [10]byte
+		var ctx [65]byte
+		_ = HPKELabeledExpandInto(crypto.SHA256, dst[:], sid[:], secret, "key", ctx[:], 16)
+	}); allocs > 0 {
+		t.Errorf("HPKELabeledExpandInto allocs = %.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		var mac [48]byte
+		_ = TLS13FinishedHashInto(crypto.SHA256, mac[:0], secret, transcript)
+	}); allocs > 0 {
+		t.Errorf("TLS13FinishedHashInto allocs = %.1f, want 0", allocs)
+	}
 }

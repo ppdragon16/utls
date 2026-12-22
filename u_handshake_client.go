@@ -305,7 +305,9 @@ func (c *Conn) makeECHClientContext() (*echClientContext, error) {
 		return nil, err
 	}
 	ech.kdfID, ech.aeadID = suite.KDFID, suite.AEADID
-	info := append([]byte("tls ech\x00"), ech.config.raw...)
+	var infoBuf [256]byte
+	info := append(infoBuf[:0], "tls ech\x00"...)
+	info = append(info, ech.config.raw...)
 	ech.encapsulatedKey, ech.hpkeContext, err = hpke.SetupSender(ech.config.KemID, suite.KDFID, suite.AEADID, echPK, info)
 	if err != nil {
 		return nil, err

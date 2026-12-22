@@ -49,8 +49,7 @@ func verifyHandshakeSignature(sigType uint8, pubkey crypto.PublicKey, hashFunc c
 		if !ok {
 			return fmt.Errorf("expected an RSA public key, got %T", pubkey)
 		}
-		signOpts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}
-		if err := rsa.VerifyPSS(pubKey, hashFunc, signed, sig, signOpts); err != nil {
+		if err := rsa.VerifyPSS(pubKey, hashFunc, signed, sig, pssVerifyOpts); err != nil {
 			return err
 		}
 	default:
@@ -63,7 +62,24 @@ var (
 	serverSignatureContext = []byte("TLS 1.3, server CertificateVerify\x00")
 	clientSignatureContext = []byte("TLS 1.3, client CertificateVerify\x00")
 	digest64Pool           = sync.Pool{New: func() any { return new([64]byte) }}
+	pssVerifyOpts          = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}
+	pssSignOptsSHA256      = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}
+	pssSignOptsSHA384      = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA384}
+	pssSignOptsSHA512      = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA512}
 )
+
+func pssOptionsForHash(h crypto.Hash) *rsa.PSSOptions {
+	switch h {
+	case crypto.SHA256:
+		return pssSignOptsSHA256
+	case crypto.SHA384:
+		return pssSignOptsSHA384
+	case crypto.SHA512:
+		return pssSignOptsSHA512
+	default:
+		return &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: h}
+	}
+}
 
 var signaturePadding = []byte{
 	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
@@ -79,6 +95,10 @@ var signaturePadding = []byte{
 // signedMessage returns the pre-hashed (if necessary) message to be signed by
 // certificate keys in TLS 1.3. See RFC 8446, Section 4.4.3.
 func signedMessage(sigHash crypto.Hash, context []byte, transcript hash.Hash) []byte {
+	return signedMessageInto(nil, sigHash, context, transcript)
+}
+
+func signedMessageInto(dst []byte, sigHash crypto.Hash, context []byte, transcript hash.Hash) []byte {
 	if sigHash == directSigning {
 		b := make([]byte, 0, len(signaturePadding)+len(context)+transcript.Size())
 		b = append(b, signaturePadding...)
@@ -92,7 +112,7 @@ func signedMessage(sigHash crypto.Hash, context []byte, transcript hash.Hash) []
 	sumBuf := digest64Pool.Get().(*[64]byte)
 	h.Write(transcript.Sum(sumBuf[:0]))
 	digest64Pool.Put(sumBuf)
-	return h.Sum(nil)
+	return h.Sum(dst)
 }
 
 // typeAndHashFromSignatureScheme returns the corresponding signature type and

@@ -614,7 +614,9 @@ func (c *Conn) processECHClientHello(outer *clientHelloMsg) (*clientHelloMsg, *e
 			c.sendAlert(alertInternalError)
 			return nil, nil, fmt.Errorf("tls: invalid EncryptedClientHelloKeys PrivateKey: %s", err)
 		}
-		info := append([]byte("tls ech\x00"), echKey.Config...)
+		var infoBuf [256]byte
+		info := append(infoBuf[:0], "tls ech\x00"...)
+		info = append(info, echKey.Config...)
 		hpkeContext, err := hpke.SetupReceipient(hpke.DHKEM_X25519_HKDF_SHA256, echCiphersuite.KDFID, echCiphersuite.AEADID, echPriv, info, encap)
 		if err != nil {
 			// attempt next trial decryption

@@ -1098,6 +1098,14 @@ func (c *Conn) maxPayloadSizeForWrite(typ recordType) int {
 
 func (c *Conn) write(data []byte) (int, error) {
 	if c.buffering {
+		if c.sendBuf == nil {
+			c.sendBuf = getBuf(max(len(data), 4096))[:0]
+		} else if len(c.sendBuf)+len(data) > cap(c.sendBuf) {
+			next := getBuf(max(cap(c.sendBuf)*2, len(c.sendBuf)+len(data)))[:0]
+			next = append(next, c.sendBuf...)
+			putBuf(c.sendBuf)
+			c.sendBuf = next
+		}
 		c.sendBuf = append(c.sendBuf, data...)
 		return len(data), nil
 	}
@@ -1109,11 +1117,17 @@ func (c *Conn) write(data []byte) (int, error) {
 
 func (c *Conn) flush() (int, error) {
 	if len(c.sendBuf) == 0 {
+		if c.sendBuf != nil {
+			putBuf(c.sendBuf)
+			c.sendBuf = nil
+		}
+		c.buffering = false
 		return 0, nil
 	}
 
 	n, err := c.conn.Write(c.sendBuf)
 	c.bytesSent += int64(n)
+	putBuf(c.sendBuf)
 	c.sendBuf = nil
 	c.buffering = false
 	return n, err
@@ -1379,6 +1393,10 @@ func (c *Conn) unmarshalHandshakeMessage(data []byte, transcript transcriptHash)
 	switch m.(type) {
 	case *utlsCompressedCertificateMsg,
 		*encryptedExtensionsMsg,
+		*finishedMsg,
+		*certificateVerifyMsg,
+		*serverKeyExchangeMsg,
+		*clientKeyExchangeMsg,
 		*keyUpdateMsg,
 		*helloRequestMsg,
 		*serverHelloDoneMsg,

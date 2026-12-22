@@ -32,6 +32,7 @@ type hkdfState struct {
 	h             fips140.Hash
 	ipad          [128]byte
 	opad          [128]byte
+	ioBuf         [128]byte
 	digest        [64]byte
 	prev          [64]byte
 	keyBuf        [64]byte
@@ -39,6 +40,26 @@ type hkdfState struct {
 	transcriptBuf [64]byte
 	labelBuf      [516]byte // max TLS 1.3 HkdfLabel is 2 + 1 + 255 + 1 + 255 = 514 bytes
 	ctr           [1]byte
+}
+
+// writeNoEscape feeds p into st.h via the pooled st.ioBuf so caller-provided
+// stack slices never escape across the hash.Hash interface boundary.
+func (st *hkdfState) writeNoEscape(p []byte) {
+	for len(p) > 0 {
+		n := copy(st.ioBuf[:], p)
+		st.h.Write(st.ioBuf[:n])
+		p = p[n:]
+	}
+}
+
+// writeStringNoEscape feeds s into st.h via the pooled st.ioBuf without
+// allocating a []byte(s) copy on the heap.
+func (st *hkdfState) writeStringNoEscape(s string) {
+	for len(s) > 0 {
+		n := copy(st.ioBuf[:], s)
+		st.h.Write(st.ioBuf[:n])
+		s = s[n:]
+	}
 }
 
 // Per-hash state pools: SHA-256 and SHA-384 are the only hashes used in TLS 1.3.
@@ -108,6 +129,7 @@ func putState(st *hkdfState, k hashKind) {
 	st.h.Reset()
 	clear(st.ipad[:blockSize])
 	clear(st.opad[:blockSize])
+	clear(st.ioBuf[:])
 	clear(st.digest[:hashLen])
 	clear(st.prev[:hashLen])
 	clear(st.keyBuf[:hashLen])
@@ -127,7 +149,7 @@ func putState(st *hkdfState, k hashKind) {
 func (st *hkdfState) initKey(key []byte, blockSize int) {
 	if len(key) > blockSize {
 		st.h.Reset()
-		st.h.Write(key)
+		st.writeNoEscape(key)
 		key = st.h.Sum(st.keyBuf[:0])
 	}
 	for i := 0; i < len(key); i++ {
@@ -163,7 +185,7 @@ func (st *hkdfState) expandWithKeyInto(k hashKind, info, out []byte) {
 			st.h.Write(prev)
 		}
 		if len(info) > 0 {
-			st.h.Write(info)
+			st.writeNoEscape(info)
 		}
 		st.ctr[0] = byte(i)
 		st.h.Write(st.ctr[:1])
@@ -202,13 +224,14 @@ func (st *hkdfState) hmacWithKeyInto(k hashKind, data, out []byte) {
 
 	st.h.Reset()
 	st.h.Write(st.ipad[:blockSize])
-	st.h.Write(data)
+	st.writeNoEscape(data)
 	innerSum := st.h.Sum(st.digest[:0])
 
 	st.h.Reset()
 	st.h.Write(st.opad[:blockSize])
 	st.h.Write(innerSum)
-	st.h.Sum(out[:0])
+	sum := st.h.Sum(st.digest[:0])
+	copy(out, sum)
 }
 
 func buildTLS13Label(st *hkdfState, label string, context []byte, length int) []byte {
@@ -242,13 +265,14 @@ func HMACInto(h crypto.Hash, dst, key, data []byte) []byte {
 
 	st.h.Reset()
 	st.h.Write(st.ipad[:blockSize])
-	st.h.Write(data)
+	st.writeNoEscape(data)
 	innerSum := st.h.Sum(st.digest[:0])
 
 	st.h.Reset()
 	st.h.Write(st.opad[:blockSize])
 	st.h.Write(innerSum)
-	out := st.h.Sum(dst)
+	sum := st.h.Sum(st.scratch[:0])
+	out := append(dst, sum...)
 
 	putState(st, kind)
 	return out
@@ -388,9 +412,9 @@ func TLS12PHashLabel(h crypto.Hash, result, secret []byte, label string, seed []
 	st.h.Reset()
 	st.h.Write(st.ipad[:blockSize])
 	if len(label) > 0 {
-		st.h.Write([]byte(label))
+		st.writeStringNoEscape(label)
 	}
-	st.h.Write(seed)
+	st.writeNoEscape(seed)
 	innerSum := st.h.Sum(st.digest[:0])
 	st.h.Reset()
 	st.h.Write(st.opad[:blockSize])
@@ -403,9 +427,9 @@ func TLS12PHashLabel(h crypto.Hash, result, secret []byte, label string, seed []
 		st.h.Write(st.ipad[:blockSize])
 		st.h.Write(a)
 		if len(label) > 0 {
-			st.h.Write([]byte(label))
+			st.writeStringNoEscape(label)
 		}
-		st.h.Write(seed)
+		st.writeNoEscape(seed)
 		innerSum := st.h.Sum(st.digest[:0])
 
 		st.h.Reset()
@@ -429,7 +453,7 @@ func TLS12PHashLabel(h crypto.Hash, result, secret []byte, label string, seed []
 
 // HPKELabeledExtractInto computes HKDF-Extract(salt, "HPKE-v1" || suiteID || label || inputKey)
 // directly into dst[:hashLen] by streaming inputs into a pooled hkdfState without
-// allocating an intermediate labeled_ikm buffer.
+// allocating an intermediate labeled_ikm buffer or escaping caller stack buffers.
 func HPKELabeledExtractInto(h crypto.Hash, dst, suiteID, salt []byte, label string, inputKey []byte) []byte {
 	kind := hashKindForHash(h)
 	hashLen := kind.size()
@@ -445,23 +469,24 @@ func HPKELabeledExtractInto(h crypto.Hash, dst, suiteID, salt []byte, label stri
 
 	st.h.Reset()
 	st.h.Write(st.ipad[:blockSize])
-	st.h.Write([]byte("HPKE-v1"))
-	st.h.Write(suiteID)
-	st.h.Write([]byte(label))
-	st.h.Write(inputKey)
+	st.writeStringNoEscape("HPKE-v1")
+	st.writeNoEscape(suiteID)
+	st.writeStringNoEscape(label)
+	st.writeNoEscape(inputKey)
 	innerSum := st.h.Sum(st.digest[:0])
 
 	st.h.Reset()
 	st.h.Write(st.opad[:blockSize])
 	st.h.Write(innerSum)
-	out := st.h.Sum(dst[:0])
+	sum := st.h.Sum(st.scratch[:0])
+	copy(dst, sum)
 	putState(st, kind)
-	return out
+	return dst
 }
 
 // HPKELabeledExpandInto computes HKDF-Expand(prk, I2OSP(length,2) || "HPKE-v1" || suiteID || label || info, length)
 // directly into dst[:length] using a pooled hkdfState without allocating an
-// intermediate labeled_info buffer.
+// intermediate labeled_info buffer or escaping caller stack buffers.
 func HPKELabeledExpandInto(h crypto.Hash, dst, suiteID, prk []byte, label string, info []byte, length uint16) []byte {
 	var out []byte
 	if cap(dst) < int(length) {
@@ -483,9 +508,8 @@ func HPKELabeledExpandInto(h crypto.Hash, dst, suiteID, prk []byte, label string
 	st := getState(kind)
 	st.initKey(prk, blockSize)
 
-	var lenBytes [2]byte
-	lenBytes[0] = byte(length >> 8)
-	lenBytes[1] = byte(length)
+	st.labelBuf[0] = byte(length >> 8)
+	st.labelBuf[1] = byte(length)
 
 	var prev []byte
 	for i := 1; i <= n; i++ {
@@ -494,12 +518,12 @@ func HPKELabeledExpandInto(h crypto.Hash, dst, suiteID, prk []byte, label string
 		if len(prev) > 0 {
 			st.h.Write(prev)
 		}
-		st.h.Write(lenBytes[:])
-		st.h.Write([]byte("HPKE-v1"))
-		st.h.Write(suiteID)
-		st.h.Write([]byte(label))
+		st.h.Write(st.labelBuf[:2])
+		st.writeStringNoEscape("HPKE-v1")
+		st.writeNoEscape(suiteID)
+		st.writeStringNoEscape(label)
 		if len(info) > 0 {
-			st.h.Write(info)
+			st.writeNoEscape(info)
 		}
 		st.ctr[0] = byte(i)
 		st.h.Write(st.ctr[:1])
@@ -522,7 +546,7 @@ func ExpandTLS13Exporter(h crypto.Hash, secret []byte, context []byte, length in
 	kind := hashKindForHash(h)
 	st := getState(kind)
 	st.h.Reset()
-	st.h.Write(context)
+	st.writeNoEscape(context)
 	ctxHash := st.h.Sum(st.digest[:0])
 	info := buildTLS13Label(st, "exporter", ctxHash, length)
 	out := make([]byte, length)
@@ -531,9 +555,10 @@ func ExpandTLS13Exporter(h crypto.Hash, secret []byte, context []byte, length in
 	return out
 }
 
-// TLS13FinishedHash computes HMAC(HKDF-Expand-Label(baseKey, "finished", "", hashLen),
-// transcript.Sum()) using a single pooled hkdfState and allocating only the returned MAC.
-func TLS13FinishedHash(h crypto.Hash, baseKey []byte, transcript fips140.Hash) []byte {
+// TLS13FinishedHashInto computes HMAC(HKDF-Expand-Label(baseKey, "finished", "", hashLen),
+// transcript.Sum()) and appends the MAC to dst with 0 heap allocations when
+// cap(dst)-len(dst) >= h.Size().
+func TLS13FinishedHashInto(h crypto.Hash, dst, baseKey []byte, transcript fips140.Hash) []byte {
 	kind := hashKindForHash(h)
 	hashLen := kind.size()
 	blockSize := kind.blockSize()
@@ -557,11 +582,18 @@ func TLS13FinishedHash(h crypto.Hash, baseKey []byte, transcript fips140.Hash) [
 	st.h.Reset()
 	st.h.Write(st.opad[:blockSize])
 	st.h.Write(innerSum)
-	out := make([]byte, 0, hashLen)
-	out = st.h.Sum(out)
+	sum := st.h.Sum(st.scratch[:0])
+	out := append(dst, sum...)
 
 	putState(st, kind)
 	return out
+}
+
+// TLS13FinishedHash computes HMAC(HKDF-Expand-Label(baseKey, "finished", "", hashLen),
+// transcript.Sum()) using a single pooled hkdfState and allocating only the returned MAC.
+func TLS13FinishedHash(h crypto.Hash, baseKey []byte, transcript fips140.Hash) []byte {
+	kind := hashKindForHash(h)
+	return TLS13FinishedHashInto(h, make([]byte, 0, kind.size()), baseKey, transcript)
 }
 
 // DeriveTLS13HandshakeSecrets derives (clientHandshakeSecret, serverHandshakeSecret,

@@ -15,7 +15,7 @@ import (
 	"hash"
 	"io"
 	"slices"
-	"sort"
+	"sync"
 	"time"
 
 	"github.com/refraction-networking/utls/internal/byteorder"
@@ -209,29 +209,44 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	// to avoid a HelloRetryRequest round-trip.
 	//
 	// Finally, pick in our fixed preference order.
-	preferredGroups := c.config.curvePreferences(c.vers)
-	preferredGroups = slices.DeleteFunc(preferredGroups, func(group CurveID) bool {
-		return !slices.Contains(hs.clientHello.supportedCurves, group)
-	})
-	if len(preferredGroups) == 0 {
+	// Single-pass 4-tier selection preserving preference order within each tier:
+	// tier 0: PQ + client key share, tier 1: PQ without key share,
+	// tier 2: non-PQ + client key share, tier 3: non-PQ without key share.
+	var selectedGroup CurveID
+	bestTier := 4
+	for _, group := range c.config.curvePreferences(c.vers) {
+		if !slices.Contains(hs.clientHello.supportedCurves, group) {
+			continue
+		}
+		var hasKS bool
+		for _, ks := range hs.clientHello.keyShares {
+			if ks.group == group {
+				hasKS = true
+				break
+			}
+		}
+		tier := 3
+		if isPQKeyExchange(group) {
+			if hasKS {
+				tier = 0
+			} else {
+				tier = 1
+			}
+		} else if hasKS {
+			tier = 2
+		}
+		if tier < bestTier {
+			bestTier = tier
+			selectedGroup = group
+			if tier == 0 {
+				break
+			}
+		}
+	}
+	if bestTier == 4 {
 		c.sendAlert(alertHandshakeFailure)
 		return errors.New("tls: no key exchanges supported by both client and server")
 	}
-	hasKeyShare := func(group CurveID) bool {
-		for _, ks := range hs.clientHello.keyShares {
-			if ks.group == group {
-				return true
-			}
-		}
-		return false
-	}
-	sort.SliceStable(preferredGroups, func(i, j int) bool {
-		return hasKeyShare(preferredGroups[i]) && !hasKeyShare(preferredGroups[j])
-	})
-	sort.SliceStable(preferredGroups, func(i, j int) bool {
-		return isPQKeyExchange(preferredGroups[i]) && !isPQKeyExchange(preferredGroups[j])
-	})
-	selectedGroup := preferredGroups[0]
 
 	var clientKeyShare *keyShare
 	for _, ks := range hs.clientHello.keyShares {
@@ -290,13 +305,19 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		// X25519MLKEM768, the shared secret is the concatenation of the ML-KEM
 		// shared secret and the X25519 shared secret. The shared secret is 64
 		// bytes (32 bytes for each part)."
-		hs.sharedKey = append(mlkemSharedSecret, hs.sharedKey...)
+		combinedSecret := make([]byte, len(mlkemSharedSecret)+len(hs.sharedKey))
+		copy(combinedSecret, mlkemSharedSecret)
+		copy(combinedSecret[len(mlkemSharedSecret):], hs.sharedKey)
+		hs.sharedKey = combinedSecret
 		// draft-kwiatkowski-tls-ecdhe-mlkem-02, Section 3.1.2: "When the
 		// X25519MLKEM768 group is negotiated, the server's key exchange value
 		// is the concatenation of an ML-KEM ciphertext returned from
 		// encapsulation to the client's encapsulation key, and the server's
 		// ephemeral X25519 share."
-		hs.hello.serverShare.data = append(ciphertext, hs.hello.serverShare.data...)
+		shareData := make([]byte, len(ciphertext)+len(hs.hello.serverShare.data))
+		copy(shareData, ciphertext)
+		copy(shareData[len(ciphertext):], hs.hello.serverShare.data)
+		hs.hello.serverShare.data = shareData
 	}
 
 	selectedProto, err := negotiateALPN(c.config.NextProtos, hs.clientHello.alpnProtocols, c.quic != nil)
@@ -477,6 +498,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 
 var echConfirmZero8 [8]byte
 
+var hashState208Pool = sync.Pool{New: func() any { return new([208]byte) }}
+
 // cloneHash uses the encoding.BinaryMarshaler and encoding.BinaryUnmarshaler
 // interfaces implemented by standard library hashes to clone the state of in
 // to a new instance of h. It returns nil if the operation fails.
@@ -491,9 +514,11 @@ func cloneHash(in hash.Hash, h crypto.Hash) hash.Hash {
 	}
 	var state []byte
 	var err error
-	var stackState [208]byte
+	var pooledBuf *[208]byte
 	if appender, ok := in.(binaryAppender); ok {
-		state, err = appender.AppendBinary(stackState[:0])
+		pooledBuf = hashState208Pool.Get().(*[208]byte)
+		defer hashState208Pool.Put(pooledBuf)
+		state, err = appender.AppendBinary(pooledBuf[:0])
 	} else if marshaler, ok := in.(binaryMarshaler); ok {
 		state, err = marshaler.MarshalBinary()
 	} else {
@@ -891,7 +916,7 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
 	signed := signedMessage(sigHash, serverSignatureContext, hs.transcript)
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
-		signOpts = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: sigHash}
+		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := hs.cert.PrivateKey.(crypto.Signer).Sign(c.config.rand(), signed, signOpts)
 	if err != nil {
@@ -1126,9 +1151,20 @@ func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: client certificate used with invalid signature algorithm")
 		}
-		signed := signedMessage(sigHash, clientSignatureContext, hs.transcript)
-		if err := verifyHandshakeSignature(sigType, c.peerCertificates[0].PublicKey,
-			sigHash, signed, certVerify.signature); err != nil {
+		var signedBuf *[64]byte
+		var signed []byte
+		if sigHash != directSigning {
+			signedBuf = digest64Pool.Get().(*[64]byte)
+			signed = signedMessageInto(signedBuf[:0], sigHash, clientSignatureContext, hs.transcript)
+		} else {
+			signed = signedMessage(sigHash, clientSignatureContext, hs.transcript)
+		}
+		err = verifyHandshakeSignature(sigType, c.peerCertificates[0].PublicKey,
+			sigHash, signed, certVerify.signature)
+		if signedBuf != nil {
+			digest64Pool.Put(signedBuf)
+		}
+		if err != nil {
 			c.sendAlert(alertDecryptError)
 			return errors.New("tls: invalid signature by the client certificate: " + err.Error())
 		}

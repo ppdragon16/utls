@@ -11,7 +11,6 @@ import (
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/mlkem"
-	"crypto/rsa"
 	"crypto/subtle"
 	"errors"
 	"hash"
@@ -1032,9 +1031,20 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: certificate used with invalid signature algorithm")
 	}
-	signed := signedMessage(sigHash, serverSignatureContext, hs.transcript)
-	if err := verifyHandshakeSignature(sigType, c.peerCertificates[0].PublicKey,
-		sigHash, signed, certVerify.signature); err != nil {
+	var signedBuf *[64]byte
+	var signed []byte
+	if sigHash != directSigning {
+		signedBuf = digest64Pool.Get().(*[64]byte)
+		signed = signedMessageInto(signedBuf[:0], sigHash, serverSignatureContext, hs.transcript)
+	} else {
+		signed = signedMessage(sigHash, serverSignatureContext, hs.transcript)
+	}
+	err = verifyHandshakeSignature(sigType, c.peerCertificates[0].PublicKey,
+		sigHash, signed, certVerify.signature)
+	if signedBuf != nil {
+		digest64Pool.Put(signedBuf)
+	}
+	if err != nil {
 		c.sendAlert(alertDecryptError)
 		return errors.New("tls: invalid signature by the server certificate: " + err.Error())
 	}
@@ -1063,7 +1073,8 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 		return unexpectedMessageError(finished, msg)
 	}
 
-	expectedMAC := hs.suite.finishedHash(c.in.trafficSecret, hs.transcript)
+	var expectedMACBuf [48]byte
+	expectedMAC := hkdf.TLS13FinishedHashInto(hs.suite.hash, expectedMACBuf[:0], c.in.trafficSecret, hs.transcript)
 	if !hmac.Equal(expectedMAC, finished.verifyData) {
 		c.sendAlert(alertDecryptError)
 		return errors.New("tls: invalid server finished hash")
@@ -1154,7 +1165,7 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
 	signed := signedMessage(sigHash, clientSignatureContext, hs.transcript)
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
-		signOpts = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: sigHash}
+		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := cert.PrivateKey.(crypto.Signer).Sign(c.config.rand(), signed, signOpts)
 	if err != nil {

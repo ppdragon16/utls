@@ -249,7 +249,20 @@ func initContext(ctx *context, sharedSecret []byte, kemID, kdfID, aeadID uint16,
 
 	key := kdf.labeledExpandInto(keyBuf[:], sid[:], secret, "key", ksContext, uint16(aeadInfo.keySize) /* Nk - key size for AEAD */)
 
-	aead, err := aeadInfo.aead(key)
+	var aead cipher.AEAD
+	var err error
+	switch aeadID {
+	case AEAD_AES_128_GCM, AEAD_AES_256_GCM:
+		var block cipher.Block
+		block, err = aes.NewCipher(key)
+		if err == nil {
+			aead, err = cipher.NewGCM(block)
+		}
+	case AEAD_ChaCha20Poly1305:
+		aead, err = chacha20poly1305.New(key)
+	default:
+		aead, err = aeadInfo.aead(key)
+	}
 	if err != nil {
 		return err
 	}
