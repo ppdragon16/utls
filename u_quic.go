@@ -170,7 +170,7 @@ func (q *UQUICConn) StoreSession(session *SessionState) error {
 		return quicError(errors.New("tls: StoreSessionTicket called on the server"))
 	}
 	cacheKey := c.clientSessionCacheKey()
-	if cacheKey == "" {
+	if cacheKey == "" || c.config.ClientSessionCache == nil {
 		return nil
 	}
 	cs := &ClientSessionState{session: session}

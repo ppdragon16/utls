@@ -655,9 +655,13 @@ func (fh *FinishedHash) getPrivateObj() finishedHash {
 	if fh == nil {
 		return finishedHash{}
 	} else {
+		server := fh.Server
+		if server == fh.Client || fh.Version >= VersionTLS12 {
+			server = nil
+		}
 		res := finishedHash{
 			client:    fh.Client,
-			server:    fh.Server,
+			server:    server,
 			clientMD5: fh.ClientMD5,
 			serverMD5: fh.ServerMD5,
 			buffer:    fh.Buffer,

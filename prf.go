@@ -194,7 +194,7 @@ type finishedHash struct {
 
 func (h *finishedHash) Write(msg []byte) (n int, err error) {
 	h.client.Write(msg)
-	if h.server != nil {
+	if h.server != nil && h.server != h.client {
 		h.server.Write(msg)
 	}
 

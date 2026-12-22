@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/refraction-networking/utls/cryptobyte"
 )
 
@@ -234,14 +235,14 @@ func TestECHRejectionIgnoresInsecureServerNameToVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "attacker.invalid"},
-		DNSNames:     []string{"attacker.invalid"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IsCA:         true,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "attacker.invalid"},
+		DNSNames:              []string{"attacker.invalid"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
@@ -357,4 +358,105 @@ func TestUQUICClientCopiesEnableSessionEventsAndStoresSession(t *testing.T) {
 		t.Fatalf("stored session missing from cache")
 	}
 	_ = qconn.Close()
+
+	// StoreSession with nil ClientSessionCache must be a safe no-op, not panic.
+	qNoCache := UQUICClient(&QUICConfig{
+		TLSConfig: &Config{
+			ServerName: "example.com",
+			MinVersion: VersionTLS13,
+		},
+	}, HelloChrome_133)
+	if err := qNoCache.StoreSession(sess); err != nil {
+		t.Fatalf("StoreSession with nil cache: %v", err)
+	}
+	_ = qNoCache.Close()
+}
+
+func TestDecompressCertAcceptsStreamingZstdWindow(t *testing.T) {
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+	go func() {
+		var drain [256]byte
+		for {
+			if _, err := c2.Read(drain[:]); err != nil {
+				return
+			}
+		}
+	}()
+	uc := UClient(c1, &Config{ServerName: "example.com"}, HelloGolang)
+	uc.certCompressionAlgs = []CertCompressionAlgo{CertCompressionZstd}
+	hs := &clientHandshakeStateTLS13{c: uc.Conn, uconn: uc}
+
+	// Build a valid minimal TLS 1.3 Certificate message body (empty context + 1 leaf cert > 2 KiB).
+	certPayload := bytes.Repeat([]byte{0x30}, 2048)
+	var b cryptobyte.Builder
+	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {}) // certificate_request_context
+	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
+		b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
+			b.AddBytes(certPayload)
+		})
+		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {}) // extensions
+	})
+	plainBody, err := b.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Encode as a streaming zstd frame (Single_Segment_Flag=0 with 8 MiB Window_Descriptor)
+	// via Flush, which previously failed with ErrWindowSizeExceeded when
+	// WithDecoderMaxMemory(256 KiB) clamped WithDecoderMaxWindow down to 256 KiB.
+	var compressed bytes.Buffer
+	zw, err := zstd.NewWriter(&compressed, zstd.WithWindowSize(8<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write(plainBody); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	certMsg, err := hs.decompressCert(utlsCompressedCertificateMsg{
+		algorithm:                    uint16(CertCompressionZstd),
+		uncompressedLength:           uint32(len(plainBody)),
+		compressedCertificateMessage: compressed.Bytes(),
+	})
+	if err != nil {
+		t.Fatalf("decompressCert streaming zstd failed: %v", err)
+	}
+	if len(certMsg.certificate.Certificate) != 1 || !bytes.Equal(certMsg.certificate.Certificate[0], certPayload) {
+		t.Fatalf("decompressed certificate mismatch")
+	}
+
+	// Verify 3-index cap limit still rejects payload larger than declared uncompressedLength.
+	if _, err := hs.decompressCert(utlsCompressedCertificateMsg{
+		algorithm:                    uint16(CertCompressionZstd),
+		uncompressedLength:           uint32(len(plainBody) - 100),
+		compressedCertificateMessage: compressed.Bytes(),
+	}); err == nil {
+		t.Fatalf("expected error when zstd output exceeds declared uncompressedLength")
+	}
+}
+
+func TestTLS12FinishedHashRoundTripDoesNotDoubleHash(t *testing.T) {
+	suite := cipherSuiteByID(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
+	if suite == nil {
+		t.Fatal("missing TLS 1.2 cipher suite")
+	}
+	direct := newFinishedHash(VersionTLS12, suite)
+	orig := newFinishedHash(VersionTLS12, suite)
+	pub := orig.getPublicObj()
+	roundTripped := pub.getPrivateObj()
+
+	msg := []byte("handshake-transcript-message")
+	_, _ = direct.Write(msg)
+	_, _ = roundTripped.Write(msg)
+
+	if !bytes.Equal(direct.Sum(), roundTripped.Sum()) {
+		t.Fatalf("TLS 1.2 finishedHash round-trip corrupted digest: got %x, want %x", roundTripped.Sum(), direct.Sum())
+	}
 }

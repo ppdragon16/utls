@@ -149,16 +149,20 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 				nil,
 				zstd.WithDecoderConcurrency(1),
 				zstd.WithDecoderMaxWindow(8<<20),
-				zstd.WithDecoderMaxMemory(maxHandshakeCertificateMsg),
+				zstd.WithDecoderMaxMemory(8<<20),
+				zstd.WithDecodeAllCapLimit(true),
 			)
 			if err != nil {
 				c.sendAlert(alertBadCertificate)
 				return nil, fmt.Errorf("failed to open zstd reader: %w", err)
 			}
 		}
-		// DecodeAll does not allocate the streaming history ringbuffer and
-		// enforces WithDecoderMaxMemory/WithDecoderMaxWindow strictly.
-		out, err := dec.DecodeAll(m.compressedCertificateMessage, rawMsg[4:4])
+		// DecodeAll writes directly into dst without allocating a streaming
+		// window ringbuffer; WithDecodeAllCapLimit(true) plus the 3-index
+		// capacity cap strictly bounds decoded output to m.uncompressedLength
+		// (<= maxHandshakeCertificateMsg) while still allowing standard RFC 8879
+		// streaming zstd frames with up to an 8 MiB Window_Descriptor.
+		out, err := dec.DecodeAll(m.compressedCertificateMessage, rawMsg[4:4:4+m.uncompressedLength])
 		if err != nil {
 			dec.Close()
 			c.sendAlert(alertBadCertificate)
