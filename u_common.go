@@ -335,11 +335,7 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 		if !ok {
 			return fmt.Errorf("unsupported extension %d", extType)
 		}
-		if extension == nil || !ok {
-			log.Printf("[Warning] Unsupported extension %d added as a &GenericExtension without Data", extType)
-			chs.Extensions = append(chs.Extensions, &GenericExtension{extType, []byte{}})
-		} else {
-			switch extType {
+		switch extType {
 			case extensionSupportedPoints:
 				if data["pt_fmts"] == nil {
 					return errors.New("pt_fmts is required")
@@ -463,9 +459,8 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 				} /*else {
 					log.Printf("[Warning] GREASE extension added but ID/Data discarded. They will be automatically re-GREASEd on ApplyPreset() call.")
 				}*/
-			}
-			chs.Extensions = append(chs.Extensions, extWriter)
 		}
+		chs.Extensions = append(chs.Extensions, extWriter)
 	}
 	return nil
 }

@@ -15,6 +15,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"hash"
+	"io"
 	"slices"
 	"time"
 
@@ -406,22 +407,53 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: server sent an unnecessary HelloRetryRequest key_share")
 		}
-		// Note: we don't support selecting X25519MLKEM768 in a HRR, because it
-		// is currently first in preference order, so if it's enabled we'll
-		// always send a key share for it.
-		//
-		// This will have to change once we support multiple hybrid KEMs.
-		if _, ok := curveForCurveID(curveID); !ok {
-			c.sendAlert(alertInternalError)
-			return errors.New("tls: CurvePreferences includes unsupported curve")
+		if curveID == X25519MLKEM768 || curveID == X25519Kyber768Draft00 {
+			ecdheKey, err := generateECDHEKey(c.config.rand(), X25519)
+			if err != nil {
+				c.sendAlert(alertInternalError)
+				return err
+			}
+			var seed [mlkem.SeedSize]byte
+			if _, err := io.ReadFull(c.config.rand(), seed[:]); err != nil {
+				clear(seed[:])
+				c.sendAlert(alertInternalError)
+				return err
+			}
+			mlkemKey, err := mlkem.NewDecapsulationKey768(seed[:])
+			clear(seed[:])
+			if err != nil {
+				c.sendAlert(alertInternalError)
+				return err
+			}
+			data := make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
+			if curveID == X25519Kyber768Draft00 {
+				copy(data, ecdheKey.PublicKey().Bytes())
+				copy(data[x25519PublicKeySize:], mlkemKey.EncapsulationKey().Bytes())
+			} else {
+				copy(data, mlkemKey.EncapsulationKey().Bytes())
+				copy(data[mlkem.EncapsulationKeySize768:], ecdheKey.PublicKey().Bytes())
+			}
+			hs.keyShareKeys = &keySharePrivateKeys{
+				curveID:    curveID,
+				ecdhe:      ecdheKey,
+				mlkemGroup: curveID,
+				mlkem:      mlkemKey,
+				mlkemEcdhe: ecdheKey,
+			}
+			hello.keyShares = []keyShare{{group: curveID, data: data}}
+		} else {
+			if _, ok := curveForCurveID(curveID); !ok {
+				c.sendAlert(alertInternalError)
+				return errors.New("tls: CurvePreferences includes unsupported curve")
+			}
+			key, err := generateECDHEKey(c.config.rand(), curveID)
+			if err != nil {
+				c.sendAlert(alertInternalError)
+				return err
+			}
+			hs.keyShareKeys = &keySharePrivateKeys{curveID: curveID, ecdhe: key}
+			hello.keyShares = []keyShare{{group: curveID, data: key.PublicKey().Bytes()}}
 		}
-		key, err := generateECDHEKey(c.config.rand(), curveID)
-		if err != nil {
-			c.sendAlert(alertInternalError)
-			return err
-		}
-		hs.keyShareKeys = &keySharePrivateKeys{curveID: curveID, ecdhe: key}
-		hello.keyShares = []keyShare{{group: curveID, data: key.PublicKey().Bytes()}}
 	}
 
 	if len(hello.pskIdentities) > 0 {
@@ -695,12 +727,24 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		ecdhePeerData = hs.serverHello.serverShare.data[:x25519PublicKeySize]
 	}
 	privKey := hs.keyShareKeys.ecdhe
-	if (hs.serverHello.serverShare.group == X25519MLKEM768 || hs.serverHello.serverShare.group == X25519Kyber768Draft00) &&
-		hs.uconn != nil && hs.uconn.clientHelloBuildStatus == BuildByUtls {
-		if hs.keyShareKeys.mlkem == nil {
+	mlkemKey := hs.keyShareKeys.mlkem
+	if hs.serverHello.serverShare.group == X25519MLKEM768 || hs.serverHello.serverShare.group == X25519Kyber768Draft00 {
+		selectedGroup := hs.serverHello.serverShare.group
+		if hs.keyShareKeys.mlkemGroup != 0 && hs.keyShareKeys.mlkemGroup != selectedGroup {
+			mlkemKey = nil
+			for _, extra := range hs.keyShareKeys.extraMlkem {
+				if extra.group == selectedGroup {
+					mlkemKey = extra.mlkem
+					privKey = extra.ecdhe
+					break
+				}
+			}
+		} else if hs.uconn != nil && hs.uconn.clientHelloBuildStatus == BuildByUtls {
+			privKey = hs.keyShareKeys.mlkemEcdhe
+		}
+		if mlkemKey == nil {
 			return c.sendAlert(alertInternalError)
 		}
-		privKey = hs.keyShareKeys.mlkemEcdhe
 	} else if wantCurve, ok := curveForCurveID(hs.serverHello.serverShare.group); ok && (privKey == nil || privKey.Curve() != wantCurve) {
 		for _, k := range hs.keyShareKeys.extraEcdhe {
 			if k != nil && k.Curve() == wantCurve {
@@ -720,11 +764,8 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 	}
 	var hybridShared [64]byte
 	if hs.serverHello.serverShare.group == X25519MLKEM768 {
-		if hs.keyShareKeys.mlkem == nil {
-			return c.sendAlert(alertInternalError)
-		}
 		ciphertext := hs.serverHello.serverShare.data[:mlkem.CiphertextSize768]
-		mlkemShared, err := hs.keyShareKeys.mlkem.Decapsulate(ciphertext)
+		mlkemShared, err := mlkemKey.Decapsulate(ciphertext)
 		if err != nil {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: invalid X25519MLKEM768 server key share")
@@ -739,11 +780,8 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 	}
 	// [uTLS] SECTION BEGIN
 	if hs.serverHello.serverShare.group == X25519Kyber768Draft00 {
-		if hs.keyShareKeys.mlkem == nil {
-			return c.sendAlert(alertInternalError)
-		}
 		ciphertext := hs.serverHello.serverShare.data[x25519PublicKeySize:]
-		kyberShared, err := kyberDecapsulate(hs.keyShareKeys.mlkem, ciphertext)
+		kyberShared, err := kyberDecapsulate(mlkemKey, ciphertext)
 		if err != nil {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: invalid X25519Kyber768Draft00 server key share")

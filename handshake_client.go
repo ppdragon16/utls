@@ -67,11 +67,11 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		return nil, nil, nil, errors.New("tls: NextProtos values too large")
 	}
 
-	supportedVersions := config.supportedVersions(roleClient)
+	supportedVersions := c.effectiveSupportedVersions(roleClient)
 	if len(supportedVersions) == 0 {
 		return nil, nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
-	maxVersion := config.maxSupportedVersion(roleClient)
+	maxVersion := c.effectiveMaxSupportedVersion(roleClient)
 
 	hello := &clientHelloMsg{
 		vers:                         maxVersion,
@@ -95,7 +95,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		hello.vers = VersionTLS12
 	}
 
-	if c.handshakes > 0 {
+	if c.handshakes > 0 && c.secureRenegotiation {
 		hello.secureRenegotiation = c.clientFinished[:]
 	}
 

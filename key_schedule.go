@@ -74,12 +74,20 @@ func (c *cipherSuiteTLS13) exportKeyingMaterialFromSecret(expMasterSecret *tls13
 	}
 }
 
+type hybridKeyShareKey struct {
+	group CurveID
+	mlkem *mlkem.DecapsulationKey768
+	ecdhe *ecdh.PrivateKey
+}
+
 type keySharePrivateKeys struct {
 	curveID    CurveID
 	ecdhe      *ecdh.PrivateKey
 	extraEcdhe []*ecdh.PrivateKey
+	mlkemGroup CurveID
 	mlkem      *mlkem.DecapsulationKey768
 	mlkemEcdhe *ecdh.PrivateKey // [uTLS] seperate ecdhe key for pq keyshare in line with Chrome, instead of reusing ecdhe key like stdlib
+	extraMlkem []hybridKeyShareKey
 }
 
 const x25519PublicKeySize = 32

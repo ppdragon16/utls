@@ -336,11 +336,11 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 		return nil, errors.New("tls: NextProtos values too large")
 	}
 
-	supportedVersions := config.supportedVersions(roleClient)
+	supportedVersions := c.effectiveSupportedVersions(roleClient)
 	if len(supportedVersions) == 0 {
 		return nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
-	maxVersion := config.maxSupportedVersion(roleClient)
+	maxVersion := c.effectiveMaxSupportedVersion(roleClient)
 
 	hello := &clientHelloMsg{
 		vers:                 min(maxVersion, VersionTLS12),
@@ -354,7 +354,7 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 		encryptedClientHello: []byte{1}, // indicate inner hello
 	}
 
-	if c.handshakes > 0 {
+	if c.handshakes > 0 && c.secureRenegotiation {
 		hello.secureRenegotiation = c.clientFinished[:]
 	}
 
@@ -408,7 +408,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		return nil, nil, errors.New("tls: NextProtos values too large")
 	}
 
-	maxVersion := config.maxSupportedVersion(roleClient)
+	maxVersion := c.effectiveMaxSupportedVersion(roleClient)
 	if maxVersion == 0 {
 		return nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
@@ -451,7 +451,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		AlpnProtocols:                config.NextProtos,
 		defaultBytes:                 [2]uint8{compressionNone, pointFormatUncompressed},
 	}
-	sv := config.appendSupportedVersions(hello.defaultVersions[:0], roleClient)
+	sv := c.appendEffectiveSupportedVersions(hello.defaultVersions[:0], roleClient)
 	hello.SupportedVersions = sv[:len(sv):len(sv)]
 	hello.CompressionMethods = hello.defaultBytes[0:1:1]
 	hello.SupportedPoints = hello.defaultBytes[1:2:2]
@@ -463,7 +463,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 		hello.Vers = VersionTLS12
 	}
 
-	if c.handshakes > 0 {
+	if c.handshakes > 0 && c.secureRenegotiation {
 		hello.SecureRenegotiation = c.clientFinished[:]
 	}
 
@@ -523,20 +523,14 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		return errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 
-	nextProtosLength := 0
-	for _, proto := range c.config.NextProtos {
-		if l := len(proto); l == 0 || l > 255 {
-			return errors.New("tls: invalid NextProtos value")
-		} else {
-			nextProtosLength += 1 + l
-		}
+	if err := validateALPNProtocols(c.config.NextProtos); err != nil {
+		return err
+	}
+	if err := validateALPNProtocols(hello.alpnProtocols); err != nil {
+		return err
 	}
 
-	if nextProtosLength > 0xffff {
-		return errors.New("tls: NextProtos values too large")
-	}
-
-	if c.handshakes > 0 {
+	if c.handshakes > 0 && c.secureRenegotiation {
 		hello.secureRenegotiation = c.clientFinished[:]
 	}
 
@@ -668,8 +662,10 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 				curveID:    existingKS.CurveID,
 				ecdhe:      existingKS.Ecdhe,
 				extraEcdhe: existingKS.extraEcdhe,
+				mlkemGroup: existingKS.mlkemGroup,
 				mlkem:      existingKS.Mlkem,
 				mlkemEcdhe: existingKS.MlkemEcdhe,
+				extraMlkem: existingKS.extraMlkem,
 			}
 			ksPtr = &ksPrivate
 		} else if c.HandshakeState.State13.EcdheKey != nil {
@@ -718,8 +714,10 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 					CurveID:    hs13.keyShareKeys.curveID,
 					Ecdhe:      hs13.keyShareKeys.ecdhe,
 					extraEcdhe: hs13.keyShareKeys.extraEcdhe,
+					mlkemGroup: hs13.keyShareKeys.mlkemGroup,
 					Mlkem:      hs13.keyShareKeys.mlkem,
 					MlkemEcdhe: hs13.keyShareKeys.mlkemEcdhe,
+					extraMlkem: hs13.keyShareKeys.extraMlkem,
 				}
 				outKS = existingKS
 			} else {

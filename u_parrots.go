@@ -2947,14 +2947,28 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 					}
 					var seed [mlkem.SeedSize]byte
 					if _, err := io.ReadFull(uconn.config.rand(), seed[:]); err != nil {
+						clear(seed[:])
 						return err
 					}
 					mlkemKey, err := mlkem.NewDecapsulationKey768(seed[:])
+					clear(seed[:])
 					if err != nil {
 						return err
 					}
 
-					keyShareData := uconn.mlkemKeyShareBuf[:]
+					var keyShareData []byte
+					if uconn.HandshakeState.State13.KeyShareKeys.Mlkem == nil {
+						keyShareData = uconn.mlkemKeyShareBuf[:]
+						uconn.HandshakeState.State13.KeyShareKeys.mlkemGroup = curveID
+						uconn.HandshakeState.State13.KeyShareKeys.Mlkem = mlkemKey
+						uconn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = ecdheKey
+					} else {
+						keyShareData = make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
+						uconn.HandshakeState.State13.KeyShareKeys.extraMlkem = append(
+							uconn.HandshakeState.State13.KeyShareKeys.extraMlkem,
+							hybridKeyShareKey{group: curveID, mlkem: mlkemKey, ecdhe: ecdheKey},
+						)
+					}
 					if curveID == X25519Kyber768Draft00 {
 						copy(keyShareData, ecdheKey.PublicKey().Bytes())
 						copy(keyShareData[x25519PublicKeySize:], mlkemKey.EncapsulationKey().Bytes())
@@ -2963,8 +2977,6 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 						copy(keyShareData[mlkem.EncapsulationKeySize768:], ecdheKey.PublicKey().Bytes())
 					}
 					ext.KeyShares[i].Data = keyShareData
-					uconn.HandshakeState.State13.KeyShareKeys.Mlkem = mlkemKey
-					uconn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = ecdheKey
 				} else {
 					ecdheKey, err := generateECDHEKey(uconn.config.rand(), curveID)
 					if err != nil {

@@ -235,8 +235,8 @@ func (uconn *UConn) uLoadSession() error {
 		if session == nil || err != nil {
 			return err
 		}
-		if session.version == VersionTLS12 {
-			// We use the session ticket extension for tls 1.2 session resumption
+		if session.version != VersionTLS13 {
+			// We use the session ticket extension for pre-TLS 1.3 session resumption
 			uconn.sessionController.initSessionTicketExt(session, hello.sessionTicket)
 			uconn.sessionController.setSessionTicketToUConn()
 		} else if _, isFake := uconn.sessionController.pskExtension.(*FakePreSharedKeyExtension); !isFake {
@@ -347,7 +347,6 @@ func (uconn *UConn) RemoveSNIExtension() error {
 	uconn.omitSNIExtension = true
 	if uconn.presetApplied {
 		uconn.removeSNIExtension()
-		uconn.HandshakeState.Hello.ServerName = ""
 	}
 	return nil
 }
@@ -360,6 +359,9 @@ func (uconn *UConn) removeSNIExtension() {
 		}
 	}
 	uconn.Extensions = filteredExts
+	if uconn.HandshakeState.Hello != nil {
+		uconn.HandshakeState.Hello.ServerName = ""
+	}
 }
 
 // Handshake runs the client handshake using given clientHandshakeState
@@ -462,6 +464,7 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
 		c.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = nil
+		c.HandshakeState.State13.KeyShareKeys.extraMlkem = nil
 		c.HandshakeState.State13.KeyShareKeys.Ecdhe = nil
 		c.HandshakeState.State13.KeyShareKeys.extraEcdhe = nil
 	}
@@ -1306,6 +1309,19 @@ func (c *Conn) isEffectiveVersionSupported(isClient bool, v uint16) bool {
 		return false
 	}
 	return true
+}
+
+func (c *Conn) appendEffectiveSupportedVersions(dst []uint16, isClient bool) []uint16 {
+	for _, v := range supportedVersions {
+		if c.isEffectiveVersionSupported(isClient, v) {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+func (c *Conn) effectiveSupportedVersions(isClient bool) []uint16 {
+	return c.appendEffectiveSupportedVersions(make([]uint16, 0, len(supportedVersions)), isClient)
 }
 
 func (c *Conn) effectiveMaxSupportedVersion(isClient bool) uint16 {

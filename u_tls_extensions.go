@@ -611,7 +611,25 @@ type ALPNExtension struct {
 	AlpnProtocols []string
 }
 
+func validateALPNProtocols(protos []string) error {
+	total := 0
+	for _, s := range protos {
+		if l := len(s); l == 0 || l > 255 {
+			return errors.New("tls: invalid NextProtos value")
+		} else {
+			total += 1 + l
+		}
+	}
+	if total > 0xffff {
+		return errors.New("tls: NextProtos values too large")
+	}
+	return nil
+}
+
 func (e *ALPNExtension) writeToUConn(uc *UConn) error {
+	if err := validateALPNProtocols(e.AlpnProtocols); err != nil {
+		return err
+	}
 	uc.HandshakeState.Hello.AlpnProtocols = e.AlpnProtocols
 	return nil
 }
@@ -625,6 +643,9 @@ func (e *ALPNExtension) Len() int {
 }
 
 func (e *ALPNExtension) Read(b []byte) (int, error) {
+	if err := validateALPNProtocols(e.AlpnProtocols); err != nil {
+		return 0, err
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -706,6 +727,9 @@ func (e *applicationSettingsExtension) Len(supportedProtocols []string) int {
 }
 
 func (e *applicationSettingsExtension) Read(b []byte, supportedProtocols []string) (int, error) {
+	if err := validateALPNProtocols(supportedProtocols); err != nil {
+		return 0, err
+	}
 	if len(b) < e.Len(supportedProtocols) {
 		return 0, io.ErrShortBuffer
 	}
