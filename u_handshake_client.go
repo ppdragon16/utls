@@ -256,17 +256,30 @@ func (hs *clientHandshakeStateTLS13) sendClientEncryptedExtensions() error {
 }
 
 func (hs *clientHandshakeStateTLS13) utlsReadServerParameters(encryptedExtensions *encryptedExtensionsMsg) error {
-	hs.c.utls.peerApplicationSettings = encryptedExtensions.utls.applicationSettings
-	hs.c.utls.applicationSettingsCodepoint = encryptedExtensions.utls.applicationSettingsCodepoint
-
-	if hs.c.utls.applicationSettingsCodepoint != 0 {
+	codepoint := encryptedExtensions.utls.applicationSettingsCodepoint
+	if codepoint != 0 {
+		var neededMask uint8
+		switch codepoint {
+		case utlsExtensionApplicationSettings:
+			neededMask = 1
+		case utlsExtensionApplicationSettingsNew:
+			neededMask = 2
+		}
+		if hs.c.echAccepted || neededMask == 0 || hs.c.utls.offeredALPSMask&neededMask == 0 {
+			return errors.New("tls: server sent unsolicited application settings extension")
+		}
 		if hs.uconn.vers < VersionTLS13 {
 			return errors.New("tls: server sent application settings at invalid version")
 		}
 		if len(hs.uconn.clientProtocol) == 0 {
 			return errors.New("tls: server sent application settings without ALPN")
 		}
+	}
 
+	hs.c.utls.peerApplicationSettings = encryptedExtensions.utls.applicationSettings
+	hs.c.utls.applicationSettingsCodepoint = codepoint
+
+	if hs.c.utls.applicationSettingsCodepoint != 0 {
 		// Check if the ALPN selected by the server exists in the client's list.
 		if alps, ok := hs.uconn.config.ApplicationSettings[hs.uconn.clientProtocol]; ok {
 			hs.c.utls.localApplicationSettings = alps

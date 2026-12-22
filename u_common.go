@@ -361,9 +361,13 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 				}
 
 				// need to add uint8 length prefix
-				fixedData := make([]byte, len(data["supported_versions"])+1)
-				fixedData[0] = uint8(len(data["supported_versions"]) & 0xff)
-				copy(fixedData[1:], data["supported_versions"])
+				svData := data["supported_versions"]
+				if len(svData) > 0xff {
+					return errors.New("supported_versions too large")
+				}
+				fixedData := make([]byte, len(svData)+1)
+				fixedData[0] = uint8(len(svData))
+				copy(fixedData[1:], svData)
 				_, err = extWriter.Write(fixedData)
 				if err != nil {
 					return err
@@ -396,16 +400,23 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 				if len(ksData)%4 != 0 {
 					return errors.New("invalid key_share length")
 				}
-				fixedData := make([]byte, 0)
+				totalLen := 0
 				for i := 0; i < len(ksData); i += 4 {
-					fixedData = append(fixedData, ksData[i:i+4]...)
 					ksLen := int(ksData[i+2])<<8 | int(ksData[i+3])
-					for j := 0; j < ksLen; j++ {
-						fixedData = append(fixedData, 0)
+					totalLen += 4 + ksLen
+					if totalLen > 0xffff {
+						return errors.New("key_share too large")
 					}
 				}
-				// add uint16 length prefix
-				fixedData = append([]byte{uint8(len(fixedData) >> 8), uint8(len(fixedData) & 0xff)}, fixedData...)
+				fixedData := make([]byte, 2+totalLen)
+				fixedData[0] = uint8(totalLen >> 8)
+				fixedData[1] = uint8(totalLen)
+				off := 2
+				for i := 0; i < len(ksData); i += 4 {
+					copy(fixedData[off:off+4], ksData[i:i+4])
+					ksLen := int(ksData[i+2])<<8 | int(ksData[i+3])
+					off += 4 + ksLen
+				}
 
 				_, err = extWriter.Write(fixedData)
 				if err != nil {
@@ -417,9 +428,13 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 				}
 
 				// need to add uint8 length prefix
-				fixedData := make([]byte, len(data["psk_key_exchange_modes"])+1)
-				fixedData[0] = uint8(len(data["psk_key_exchange_modes"]) & 0xff)
-				copy(fixedData[1:], data["psk_key_exchange_modes"])
+				pskData := data["psk_key_exchange_modes"]
+				if len(pskData) > 0xff {
+					return errors.New("psk_key_exchange_modes too large")
+				}
+				fixedData := make([]byte, len(pskData)+1)
+				fixedData[0] = uint8(len(pskData))
+				copy(fixedData[1:], pskData)
 				_, err = extWriter.Write(fixedData)
 				if err != nil {
 					return err
@@ -430,9 +445,13 @@ func (chs *ClientHelloSpec) ImportTLSClientHello(data map[string][]byte) error {
 				}
 
 				// need to add uint8 length prefix
-				fixedData := make([]byte, len(data["cert_compression_algs"])+1)
-				fixedData[0] = uint8(len(data["cert_compression_algs"]) & 0xff)
-				copy(fixedData[1:], data["cert_compression_algs"])
+				ccaData := data["cert_compression_algs"]
+				if len(ccaData) > 0xff {
+					return errors.New("cert_compression_algs too large")
+				}
+				fixedData := make([]byte, len(ccaData)+1)
+				fixedData[0] = uint8(len(ccaData))
+				copy(fixedData[1:], ccaData)
 				_, err = extWriter.Write(fixedData)
 				if err != nil {
 					return err

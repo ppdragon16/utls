@@ -226,6 +226,16 @@ func (uconn *UConn) uLoadSession() error {
 		if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
 			return nil
 		}
+		if uconn.quic != nil {
+			// QUIC is TLS 1.3-only; skip loading (and avoid spurious QUICResumeSession
+			// events) when the uTLS preset has no real PSK extension.
+			if uconn.sessionController.pskExtension == nil {
+				return nil
+			}
+			if _, isFake := uconn.sessionController.pskExtension.(*FakePreSharedKeyExtension); isFake {
+				return nil
+			}
+		}
 		if psk, isFake := uconn.sessionController.pskExtension.(*FakePreSharedKeyExtension); isFake && psk.IsInitialized() {
 			return nil
 		}
@@ -324,8 +334,10 @@ func (uconn *UConn) SetClientRandom(r []byte) error {
 }
 
 func (uconn *UConn) SetSNI(sni string) {
-	hname := hostnameInSNI(sni)
-	uconn.utls.serverName = hname
+	// Store raw sni (including IP literals) so effectiveServerName() retains it
+	// for certificate IP SAN verification and session cache keys; SNIExtension
+	// omits wire SNI for IP literals via hostnameInSNI.
+	uconn.utls.serverName = sni
 	uconn.utls.serverNameSet = true
 	if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
 		return
@@ -333,7 +345,7 @@ func (uconn *UConn) SetSNI(sni string) {
 	for _, ext := range uconn.Extensions {
 		sniExt, ok := ext.(*SNIExtension)
 		if ok {
-			sniExt.ServerName = hname
+			sniExt.ServerName = sni
 		}
 	}
 }
@@ -579,6 +591,7 @@ func (c *UConn) Write(b []byte) (int, error) {
 }
 
 func (uconn *UConn) ApplyConfig() error {
+	uconn.utls.offeredALPSMask = 0
 	for _, ext := range uconn.Extensions {
 		err := ext.writeToUConn(uconn)
 		if err != nil {
@@ -1163,6 +1176,14 @@ func (uconn *UConn) setTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []T
 		}
 		uconn.utls.minVersion = effectiveMin
 		uconn.utls.maxVersion = effectiveMax
+	} else {
+		effectiveMax := maxTLSVers
+		if uconn.config.MaxVersion != 0 && uconn.config.MaxVersion < effectiveMax {
+			effectiveMax = uconn.config.MaxVersion
+		}
+		if effectiveMax < VersionTLS13 {
+			return fmt.Errorf("uTLS ECH requires TLS 1.3 support, but effective max version is 0x%X", effectiveMax)
+		}
 	}
 
 	return nil
@@ -1265,6 +1286,7 @@ type utlsConnExtraFields struct {
 	peerApplicationSettings      []byte
 	localApplicationSettings     []byte
 	applicationSettingsCodepoint uint16
+	offeredALPSMask              uint8 // bit 0: 17513, bit 1: 17613
 
 	sessionController *sessionController
 
@@ -1433,7 +1455,9 @@ func (c *UConn) handleRenegotiation() error {
 	c.handshakeMutex.Lock()
 	defer c.handshakeMutex.Unlock()
 
+	c.out.Lock()
 	c.isHandshakeComplete.Store(false)
+	c.out.Unlock()
 
 	defer c.enterHandshake()()
 
@@ -1510,6 +1534,9 @@ func (c *UConn) handleRenegotiation() error {
 	// [uTLS section ends]
 	if c.handshakeErr = c.clientHandshake(context.Background()); c.handshakeErr == nil {
 		c.handshakes++
+	} else {
+		// Flush any buffered fatal alert and recycle c.sendBuf on failure.
+		c.flush()
 	}
 	return c.handshakeErr
 }

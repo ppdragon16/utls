@@ -158,7 +158,7 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 		return err
 	}
 
-	c.buffering = true
+	c.setBuffering(true)
 	if err := hs.processServerHello(); err != nil {
 		return err
 	}
@@ -861,6 +861,9 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 			c.sendAlert(alertUnsupportedExtension)
 			return err
 		}
+	} else if encryptedExtensions.utls.applicationSettingsCodepoint != 0 {
+		c.sendAlert(alertUnsupportedExtension)
+		return errors.New("tls: server sent unsolicited application settings extension")
 	}
 	// [UTLS SECTION ENDS]
 

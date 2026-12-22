@@ -529,16 +529,25 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	}
 
 	if c.quic != nil {
+		isBuildByUtls := c.utls.sessionController != nil && !c.utls.sessionController.shouldLoadSessionWriteBinders()
 		if c.quic.enableSessionEvents {
-			if err := c.quicResumeSession(session); err != nil {
+			resumeSession := session
+			if isBuildByUtls && session.EarlyData {
+				// uTLS custom presets do not marshal an early_data extension, so
+				// do not advertise 0-RTT early data to the QUIC stack.
+				sCopy := *session
+				sCopy.EarlyData = false
+				resumeSession = &sCopy
+			}
+			if err := c.quicResumeSession(resumeSession); err != nil {
 				return nil, nil, nil, err
 			}
 		}
 
 		// For 0-RTT, the cipher suite has to match exactly, and we need to be
-		// offering the same ALPN. Disable 0-RTT on ECH inner hellos until
-		// QUIC early-key derivation operates on ech.innerHello directly.
-		if !echInner && session.EarlyData && mutualCipherSuiteTLS13(hello.cipherSuites, session.cipherSuite) != nil {
+		// offering the same ALPN. Disable 0-RTT on ECH inner hellos and on
+		// BuildByUtls ClientHellos (which do not marshal early_data).
+		if !echInner && !isBuildByUtls && session.EarlyData && mutualCipherSuiteTLS13(hello.cipherSuites, session.cipherSuite) != nil {
 			for _, alpn := range hello.alpnProtocols {
 				if alpn == session.alpnProtocol {
 					hello.earlyData = true
@@ -628,7 +637,7 @@ func (hs *clientHandshakeState) handshake() error {
 		return err
 	}
 
-	c.buffering = true
+	c.setBuffering(true)
 	c.didResume = isResume
 	if isResume {
 		if err := hs.establishKeys(); err != nil {

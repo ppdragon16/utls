@@ -72,7 +72,7 @@ func (hs *serverHandshakeState) handshake() error {
 	}
 
 	// For an overview of TLS handshaking, see RFC 5246, Section 7.3.
-	c.buffering = true
+	c.setBuffering(true)
 	if err := hs.checkForResumption(); err != nil {
 		return err
 	}
@@ -114,7 +114,7 @@ func (hs *serverHandshakeState) handshake() error {
 			return err
 		}
 		c.clientFinishedIsFirst = true
-		c.buffering = true
+		c.setBuffering(true)
 		if err := hs.sendSessionTicket(); err != nil {
 			return err
 		}

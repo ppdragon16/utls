@@ -1115,7 +1115,19 @@ func (c *Conn) write(data []byte) (int, error) {
 	return n, err
 }
 
+func (c *Conn) setBuffering(b bool) {
+	c.out.Lock()
+	c.buffering = b
+	c.out.Unlock()
+}
+
 func (c *Conn) flush() (int, error) {
+	c.out.Lock()
+	defer c.out.Unlock()
+	return c.flushLocked()
+}
+
+func (c *Conn) flushLocked() (int, error) {
 	if len(c.sendBuf) == 0 {
 		if c.sendBuf != nil {
 			putBuf(c.sendBuf)
@@ -1142,7 +1154,7 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 		}
 		c.quicWriteCryptoData(c.out.level, data)
 		if !c.buffering {
-			if _, err := c.flush(); err != nil {
+			if _, err := c.flushLocked(); err != nil {
 				return 0, err
 			}
 		}
@@ -1520,9 +1532,14 @@ func (c *Conn) handleRenegotiation() error {
 	c.handshakeMutex.Lock()
 	defer c.handshakeMutex.Unlock()
 
+	c.out.Lock()
 	c.isHandshakeComplete.Store(false)
+	c.out.Unlock()
 	if c.handshakeErr = c.clientHandshake(context.Background()); c.handshakeErr == nil {
 		c.handshakes++
+	} else {
+		// Flush any buffered fatal alert and recycle c.sendBuf on failure.
+		c.flush()
 	}
 	return c.handshakeErr
 }
@@ -1676,11 +1693,18 @@ func (c *Conn) recycleReadBuffersLocked() {
 // tryRecycleReadBuffers attempts a single non-blocking TryLock on c.in and
 // recycles rawInput/hand if no reader currently holds the lock.
 func (c *Conn) tryRecycleReadBuffers() {
-	if !c.in.TryLock() {
-		return
+	if c.in.TryLock() {
+		c.recycleReadBuffersLocked()
+		c.in.Unlock()
 	}
-	c.recycleReadBuffersLocked()
-	c.in.Unlock()
+	if c.out.TryLock() {
+		if c.sendBuf != nil {
+			putBuf(c.sendBuf)
+			c.sendBuf = nil
+		}
+		c.buffering = false
+		c.out.Unlock()
+	}
 }
 
 // unlockRead releases c.in, recycling rawInput/hand immediately if Close ran

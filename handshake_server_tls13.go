@@ -80,7 +80,7 @@ func (hs *serverHandshakeStateTLS13) handshake() error {
 	if err := hs.pickCertificate(); err != nil {
 		return err
 	}
-	c.buffering = true
+	c.setBuffering(true)
 	if err := hs.sendServerParameters(); err != nil {
 		return err
 	}

@@ -200,7 +200,7 @@ func (e *SNIExtension) Write(b []byte) (int, error) {
 }
 
 func (e *SNIExtension) writeToUConn(uc *UConn) error {
-	if len(uc.config.EncryptedClientHelloConfigList) == 0 { // with ech, e.ServerName is the outer public name and should not be copied
+	if len(uc.config.EncryptedClientHelloConfigList) == 0 && e.ServerName != "" { // with ech, e.ServerName is the outer public name and should not be copied
 		uc.utls.serverName = e.ServerName
 		uc.utls.serverNameSet = true
 	}
@@ -786,6 +786,11 @@ type ApplicationSettingsExtension struct {
 	SupportedProtocols []string
 }
 
+func (e *ApplicationSettingsExtension) writeToUConn(uc *UConn) error {
+	uc.utls.offeredALPSMask |= 1
+	return nil
+}
+
 func (e *ApplicationSettingsExtension) Len() int {
 	return e.applicationSettingsExtension.Len(e.SupportedProtocols)
 }
@@ -823,6 +828,11 @@ func (e *ApplicationSettingsExtension) Write(b []byte) (int, error) {
 type ApplicationSettingsExtensionNew struct {
 	applicationSettingsExtension
 	SupportedProtocols []string
+}
+
+func (e *ApplicationSettingsExtensionNew) writeToUConn(uc *UConn) error {
+	uc.utls.offeredALPSMask |= 2
+	return nil
 }
 
 func (e *ApplicationSettingsExtensionNew) Len() int {
