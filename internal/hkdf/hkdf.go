@@ -463,7 +463,12 @@ func HPKELabeledExtractInto(h crypto.Hash, dst, suiteID, salt []byte, label stri
 // directly into dst[:length] using a pooled hkdfState without allocating an
 // intermediate labeled_info buffer.
 func HPKELabeledExpandInto(h crypto.Hash, dst, suiteID, prk []byte, label string, info []byte, length uint16) []byte {
-	out := dst[:length]
+	var out []byte
+	if cap(dst) < int(length) {
+		out = make([]byte, length)
+	} else {
+		out = dst[:length]
+	}
 	if length == 0 {
 		return out
 	}

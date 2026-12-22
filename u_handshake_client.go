@@ -90,17 +90,17 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 		return nil, nil, fmt.Errorf("uncompressed certificate length (%d) exceeds maximum (%d)", m.uncompressedLength, maxHandshakeCertificateMsg)
 	}
 
-	rawMsg = getBuf(int(m.uncompressedLength) + 4) // +4 for message type and uint24 length field
+	buf := getBuf(int(m.uncompressedLength) + 4) // +4 for message type and uint24 length field
+	var transferBuf bool
 	defer func() {
-		if err != nil && rawMsg != nil {
-			putBuf(rawMsg)
-			rawMsg = nil
+		if !transferBuf {
+			putBuf(buf)
 		}
 	}()
-	rawMsg[0] = typeCertificate
-	rawMsg[1] = uint8(m.uncompressedLength >> 16)
-	rawMsg[2] = uint8(m.uncompressedLength >> 8)
-	rawMsg[3] = uint8(m.uncompressedLength)
+	buf[0] = typeCertificate
+	buf[1] = uint8(m.uncompressedLength >> 16)
+	buf[2] = uint8(m.uncompressedLength >> 8)
+	buf[3] = uint8(m.uncompressedLength)
 
 	switch CertCompressionAlgo(m.algorithm) {
 	case CertCompressionBrotli:
@@ -117,7 +117,7 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 		}()
 		decompressed = br
 
-		if err = readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
+		if err = readExactDecompressed(c, decompressed, buf[4:], m.uncompressedLength); err != nil {
 			return nil, nil, err
 		}
 		brOK = true
@@ -146,7 +146,7 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 		}()
 		decompressed = rc
 
-		if err = readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
+		if err = readExactDecompressed(c, decompressed, buf[4:], m.uncompressedLength); err != nil {
 			return nil, nil, err
 		}
 		rcOK = true
@@ -174,7 +174,7 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 		// (<= maxHandshakeCertificateMsg) while still allowing standard RFC 8879
 		// streaming zstd frames with up to an 8 MiB Window_Descriptor.
 		var out []byte
-		out, err = dec.DecodeAll(m.compressedCertificateMessage, rawMsg[4:4:4+m.uncompressedLength])
+		out, err = dec.DecodeAll(m.compressedCertificateMessage, buf[4:4:4+m.uncompressedLength])
 		if err != nil {
 			dec.Close()
 			c.sendAlert(alertBadCertificate)
@@ -186,8 +186,8 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 			err = fmt.Errorf("decompressed len (%d) does not match specified len (%d)", len(out), m.uncompressedLength)
 			return nil, nil, err
 		}
-		if len(out) > 0 && &out[0] != &rawMsg[4] {
-			copy(rawMsg[4:], out)
+		if len(out) > 0 && &out[0] != &buf[4] {
+			copy(buf[4:], out)
 		}
 
 	default:
@@ -197,11 +197,12 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 	}
 
 	certMsg = new(certificateMsgTLS13)
-	if !certMsg.unmarshal(rawMsg) {
+	if !certMsg.unmarshal(buf) {
 		err = c.sendAlert(alertUnexpectedMessage)
 		return nil, nil, err
 	}
-	return certMsg, rawMsg, nil
+	transferBuf = true
+	return certMsg, buf, nil
 }
 
 func readExactDecompressed(c *Conn, decompressed io.Reader, dst []byte, expected uint32) error {

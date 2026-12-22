@@ -922,7 +922,10 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 			decompressedCertBuf = decompBuf
 		}
 	}
-	if decompressedCertBuf != nil {
+	// Skip returning the pooled decompressed cert buffer when the caller
+	// installed VerifyPeerCertificate, since rawCerts slices alias it and the
+	// callback may retain references beyond verification.
+	if decompressedCertBuf != nil && c.config.VerifyPeerCertificate == nil {
 		defer putBuf(decompressedCertBuf)
 	}
 	// [UTLS SECTION ENDS]

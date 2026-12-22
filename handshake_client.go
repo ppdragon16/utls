@@ -49,7 +49,8 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	config := c.config
 
 	// [UTLS SECTION START]
-	if len(config.ServerName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
+	serverName := c.effectiveServerName()
+	if len(serverName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
 		return nil, nil, nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 	// [UTLS SECTION END]
@@ -79,7 +80,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		extendedMasterSecret:         true,
 		ocspStapling:                 true,
 		scts:                         true,
-		serverName:                   hostnameInSNI(config.ServerName),
+		serverName:                   hostnameInSNI(serverName),
 		supportedCurves:              config.curvePreferences(maxVersion),
 		supportedPoints:              []uint8{pointFormatUncompressed},
 		secureRenegotiationSupported: true,
@@ -370,7 +371,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	// If we are negotiating a protocol version that's lower than what we
 	// support, check for the server downgrade canaries.
 	// See RFC 8446, Section 4.1.3.
-	maxVers := c.config.maxSupportedVersion(roleClient)
+	maxVers := c.effectiveMaxSupportedVersion(roleClient)
 	tls12Downgrade := string(serverHello.random[24:]) == downgradeCanaryTLS12
 	tls11Downgrade := string(serverHello.random[24:]) == downgradeCanaryTLS11
 	if maxVers == VersionTLS13 && c.vers <= VersionTLS12 && (tls12Downgrade || tls11Downgrade) ||
@@ -577,10 +578,15 @@ func (c *Conn) pickTLSVersion(serverHello *serverHelloMsg) error {
 		peerVersion = serverHello.supportedVersion
 	}
 
-	vers, ok := c.config.mutualVersion(roleClient, []uint16{peerVersion})
-	if !ok || (c.quic != nil && vers != VersionTLS13) ||
-		(c.utls.minVersion != 0 && vers < c.utls.minVersion) ||
-		(c.utls.maxVersion != 0 && vers > c.utls.maxVersion) {
+	var vers uint16
+	var ok bool
+	for _, v := range supportedVersions {
+		if v == peerVersion && c.isEffectiveVersionSupported(roleClient, v) {
+			vers, ok = v, true
+			break
+		}
+	}
+	if !ok {
 		c.sendAlert(alertProtocolVersion)
 		return fmt.Errorf("tls: server selected unsupported protocol version %x", peerVersion)
 	}

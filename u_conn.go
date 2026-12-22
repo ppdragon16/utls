@@ -78,9 +78,9 @@ type UConn struct {
 	serverHelloVal      PubServerHelloMsg
 	suite13Val          PubCipherSuiteTLS13
 	sessionCtrlVal      sessionController
-	keyShareKeysVal  KeySharePrivateKeys
-	randBuf          [64 + 2*ssl_grease_last_index]byte
-	mlkemKeyShareBuf [mlkem.EncapsulationKeySize768 + x25519PublicKeySize]byte
+	keyShareKeysVal     KeySharePrivateKeys
+	randBuf             [64 + 2*ssl_grease_last_index]byte
+	mlkemKeyShareBuf    [mlkem.EncapsulationKeySize768 + x25519PublicKeySize]byte
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -1280,23 +1280,41 @@ func (c *Conn) effectiveServerName() string {
 	return c.config.ServerName
 }
 
-func (c *Conn) effectiveMaxSupportedVersion(isClient bool) uint16 {
-	v := c.config.maxSupportedVersion(isClient)
-	if c.utls.maxVersion != 0 && (v == 0 || v > c.utls.maxVersion) {
-		for _, cand := range supportedVersions {
-			if cand > c.utls.maxVersion {
-				continue
-			}
-			if c.utls.minVersion != 0 && cand < c.utls.minVersion {
-				continue
-			}
-			if c.config.isVersionSupported(isClient, cand) {
-				return cand
-			}
-		}
-		return 0
+func (c *Conn) isEffectiveVersionSupported(isClient bool, v uint16) bool {
+	if isClient && c.config != nil && len(c.config.EncryptedClientHelloConfigList) > 0 && v < VersionTLS13 {
+		return false
 	}
-	return v
+	if c.quic != nil && v != VersionTLS13 {
+		return false
+	}
+	if c.config != nil && c.config.MinVersion != 0 && v < c.config.MinVersion {
+		return false
+	}
+	if c.config != nil && c.config.MaxVersion != 0 && v > c.config.MaxVersion {
+		return false
+	}
+	if c.utls.minVersion != 0 {
+		if v < c.utls.minVersion {
+			return false
+		}
+	} else if (c.config == nil || c.config.MinVersion == 0) && v < VersionTLS12 {
+		if isClient {
+			return false
+		}
+	}
+	if c.utls.maxVersion != 0 && v > c.utls.maxVersion {
+		return false
+	}
+	return true
+}
+
+func (c *Conn) effectiveMaxSupportedVersion(isClient bool) uint16 {
+	for _, v := range supportedVersions {
+		if c.isEffectiveVersionSupported(isClient, v) {
+			return v
+		}
+	}
+	return 0
 }
 
 // Read reads data from the connection.

@@ -1,12 +1,15 @@
 package tls
 
 import (
+	"bytes"
 	"context"
+	"crypto"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/refraction-networking/utls/internal/hkdf"
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -290,3 +293,99 @@ func TestEnableWeakCiphersPreservesOldChaCha20(t *testing.T) {
 	}
 }
 
+func TestHelloGolangSetSNIUsesEffectiveServerName(t *testing.T) {
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	cfgEmpty := &Config{}
+	uc1 := UClient(c1, cfgEmpty, HelloGolang)
+	uc1.SetSNI("override.example.com")
+	hello1, _, _, err := uc1.makeClientHello()
+	if err != nil {
+		t.Fatalf("HelloGolang makeClientHello after SetSNI failed: %v", err)
+	}
+	if hello1.serverName != "override.example.com" {
+		t.Fatalf("hello.serverName = %q, want override.example.com", hello1.serverName)
+	}
+	if cfgEmpty.ServerName != "" {
+		t.Fatalf("shared Config.ServerName mutated to %q", cfgEmpty.ServerName)
+	}
+
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	cfgOrig := &Config{ServerName: "orig.example.com"}
+	uc2 := UClient(c2, cfgOrig, HelloGolang)
+	uc2.SetSNI("override.example.com")
+	hello2, _, _, err := uc2.makeClientHello()
+	if err != nil {
+		t.Fatalf("HelloGolang makeClientHello override failed: %v", err)
+	}
+	if hello2.serverName != "override.example.com" {
+		t.Fatalf("hello.serverName = %q, want override.example.com", hello2.serverName)
+	}
+	if cfgOrig.ServerName != "orig.example.com" {
+		t.Fatalf("shared Config.ServerName mutated to %q", cfgOrig.ServerName)
+	}
+}
+
+func TestSetTLSVersAllowsTLS10WhenConfigMinVersionZero(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+	go func() {
+		var drain [64]byte
+		for {
+			if _, err := s.Read(drain[:]); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Plain Conn with MinVersion == 0 must still enforce TLS 1.2 floor.
+	plain := Client(c, &Config{ServerName: "example.com"})
+	if err := plain.pickTLSVersion(&serverHelloMsg{vers: VersionTLS10}); err == nil {
+		t.Fatal("plain Conn with MinVersion=0 accepted TLS 1.0, want error")
+	}
+
+	// UConn preset advertising TLS 1.0..1.2 with Config.MinVersion == 0 must accept TLS 1.0.
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	go func() {
+		var drain [64]byte
+		for {
+			if _, err := s2.Read(drain[:]); err != nil {
+				return
+			}
+		}
+	}()
+	uc := UClient(c2, &Config{ServerName: "example.com"}, HelloChrome_62)
+	if err := uc.BuildHandshakeState(); err != nil {
+		t.Fatalf("HelloChrome_62 BuildHandshakeState: %v", err)
+	}
+	if err := uc.pickTLSVersion(&serverHelloMsg{vers: VersionTLS10}); err != nil {
+		t.Fatalf("HelloChrome_62 pickTLSVersion(TLS 1.0) failed: %v", err)
+	}
+	if err := uc.pickTLSVersion(&serverHelloMsg{vers: VersionTLS12, supportedVersion: VersionTLS13}); err == nil {
+		t.Fatal("HelloChrome_62 accepted TLS 1.3, want error")
+	}
+
+	// Explicit SetTLSVers(TLS 1.0, TLS 1.1) must report effectiveMaxSupportedVersion == TLS 1.1.
+	if err := uc.SetTLSVers(VersionTLS10, VersionTLS11, nil); err != nil {
+		t.Fatalf("SetTLSVers(1.0, 1.1): %v", err)
+	}
+	if got := uc.effectiveMaxSupportedVersion(roleClient); got != VersionTLS11 {
+		t.Fatalf("effectiveMaxSupportedVersion = 0x%x, want VersionTLS11 (0x%x)", got, VersionTLS11)
+	}
+}
+
+func TestHPKELabeledExpandIntoAllocatesWhenDstTooSmall(t *testing.T) {
+	prk := make([]byte, 32)
+	gotNil := hkdf.HPKELabeledExpandInto(crypto.SHA256, nil, []byte("suite"), prk, "key", []byte("info"), 16)
+	dst := make([]byte, 0, 16)
+	gotBuf := hkdf.HPKELabeledExpandInto(crypto.SHA256, dst, []byte("suite"), prk, "key", []byte("info"), 16)
+	if len(gotNil) != 16 || !bytes.Equal(gotNil, gotBuf) {
+		t.Fatalf("HPKELabeledExpandInto mismatch: len=%d, equal=%v", len(gotNil), bytes.Equal(gotNil, gotBuf))
+	}
+}
