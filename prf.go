@@ -77,11 +77,13 @@ func prf10(secret []byte, label string, seed []byte, keyLen int) []byte {
 	return result
 }
 
-// prf12ByHash implements the TLS 1.2 PRF using pooled hkdfState for SHA-256/SHA-384.
-func prf12ByHash(h crypto.Hash) prfFunc {
-	return func(secret []byte, label string, seed []byte, keyLen int) []byte {
-		return tls12.PRFByHash(h, secret, label, seed, keyLen)
-	}
+// Static TLS 1.2 PRF helpers avoid allocating a closure on every prfAndHashForVersion call.
+func prf12SHA256(secret []byte, label string, seed []byte, keyLen int) []byte {
+	return tls12.PRFByHash(crypto.SHA256, secret, label, seed, keyLen)
+}
+
+func prf12SHA384(secret []byte, label string, seed []byte, keyLen int) []byte {
+	return tls12.PRFByHash(crypto.SHA384, secret, label, seed, keyLen)
 }
 
 const (
@@ -101,9 +103,9 @@ func prfAndHashForVersion(version uint16, suite *cipherSuite) (prfFunc, crypto.H
 		return prf10, crypto.Hash(0)
 	case VersionTLS12:
 		if suite.flags&suiteSHA384 != 0 {
-			return prf12ByHash(crypto.SHA384), crypto.SHA384
+			return prf12SHA384, crypto.SHA384
 		}
-		return prf12ByHash(crypto.SHA256), crypto.SHA256
+		return prf12SHA256, crypto.SHA256
 	default:
 		panic("unknown version")
 	}
@@ -117,9 +119,17 @@ func prfForVersion(version uint16, suite *cipherSuite) prfFunc {
 // masterFromPreMasterSecret generates the master secret from the pre-master
 // secret. See RFC 5246, Section 8.1.
 func masterFromPreMasterSecret(version uint16, suite *cipherSuite, preMasterSecret, clientRandom, serverRandom []byte) []byte {
-	seed := make([]byte, 0, len(clientRandom)+len(serverRandom))
-	seed = append(seed, clientRandom...)
-	seed = append(seed, serverRandom...)
+	var seedBuf [64]byte
+	var seed []byte
+	if len(clientRandom)+len(serverRandom) <= len(seedBuf) {
+		n := copy(seedBuf[:], clientRandom)
+		n += copy(seedBuf[n:], serverRandom)
+		seed = seedBuf[:n]
+	} else {
+		seed = make([]byte, 0, len(clientRandom)+len(serverRandom))
+		seed = append(seed, clientRandom...)
+		seed = append(seed, serverRandom...)
+	}
 
 	return prfForVersion(version, suite)(preMasterSecret, masterSecretLabel, seed, masterSecretLength)
 }
@@ -140,9 +150,17 @@ func extMasterFromPreMasterSecret(version uint16, suite *cipherSuite, preMasterS
 // secret, given the lengths of the MAC key, cipher key and IV, as defined in
 // RFC 2246, Section 6.3.
 func keysFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clientRandom, serverRandom []byte, macLen, keyLen, ivLen int) (clientMAC, serverMAC, clientKey, serverKey, clientIV, serverIV []byte) {
-	seed := make([]byte, 0, len(serverRandom)+len(clientRandom))
-	seed = append(seed, serverRandom...)
-	seed = append(seed, clientRandom...)
+	var seedBuf [64]byte
+	var seed []byte
+	if len(serverRandom)+len(clientRandom) <= len(seedBuf) {
+		n := copy(seedBuf[:], serverRandom)
+		n += copy(seedBuf[n:], clientRandom)
+		seed = seedBuf[:n]
+	} else {
+		seed = make([]byte, 0, len(serverRandom)+len(clientRandom))
+		seed = append(seed, serverRandom...)
+		seed = append(seed, clientRandom...)
+	}
 
 	n := 2*macLen + 2*keyLen + 2*ivLen
 	keyMaterial := prfForVersion(version, suite)(masterSecret, keyExpansionLabel, seed, n)
@@ -220,16 +238,26 @@ func (h finishedHash) Sum() []byte {
 	return h.client.Sum(out)
 }
 
+func (h finishedHash) appendSum(dst []byte) []byte {
+	if h.version >= VersionTLS12 {
+		return h.client.Sum(dst)
+	}
+	dst = h.clientMD5.Sum(dst)
+	return h.client.Sum(dst)
+}
+
 // clientSum returns the contents of the verify_data member of a client's
 // Finished message.
 func (h finishedHash) clientSum(masterSecret []byte) []byte {
-	return h.prf(masterSecret, clientFinishedLabel, h.Sum(), finishedVerifyLength)
+	var sumBuf [48]byte
+	return h.prf(masterSecret, clientFinishedLabel, h.appendSum(sumBuf[:0]), finishedVerifyLength)
 }
 
 // serverSum returns the contents of the verify_data member of a server's
 // Finished message.
 func (h finishedHash) serverSum(masterSecret []byte) []byte {
-	return h.prf(masterSecret, serverFinishedLabel, h.Sum(), finishedVerifyLength)
+	var sumBuf [48]byte
+	return h.prf(masterSecret, serverFinishedLabel, h.appendSum(sumBuf[:0]), finishedVerifyLength)
 }
 
 // hashForClientCertificate returns the handshake messages so far, pre-hashed if

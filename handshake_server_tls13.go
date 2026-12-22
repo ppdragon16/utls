@@ -480,16 +480,24 @@ var echConfirmZero8 [8]byte
 // interfaces implemented by standard library hashes to clone the state of in
 // to a new instance of h. It returns nil if the operation fails.
 func cloneHash(in hash.Hash, h crypto.Hash) hash.Hash {
-	// Recreate the interface to avoid importing encoding.
+	// Recreate the interfaces to avoid importing encoding.
+	type binaryAppender interface {
+		AppendBinary(b []byte) ([]byte, error)
+	}
 	type binaryMarshaler interface {
 		MarshalBinary() (data []byte, err error)
 		UnmarshalBinary(data []byte) error
 	}
-	marshaler, ok := in.(binaryMarshaler)
-	if !ok {
+	var state []byte
+	var err error
+	var stackState [208]byte
+	if appender, ok := in.(binaryAppender); ok {
+		state, err = appender.AppendBinary(stackState[:0])
+	} else if marshaler, ok := in.(binaryMarshaler); ok {
+		state, err = marshaler.MarshalBinary()
+	} else {
 		return nil
 	}
-	state, err := marshaler.MarshalBinary()
 	if err != nil {
 		return nil
 	}

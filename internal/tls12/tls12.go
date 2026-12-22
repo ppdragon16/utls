@@ -29,21 +29,13 @@ func PRF(hash func() hash.Hash, secret []byte, label string, seed []byte, keyLen
 }
 
 // PRFByHash implements the TLS 1.2 PRF using a pooled hkdfState when h is
-// SHA-256 or SHA-384, eliminating per-call hmac.New/hash allocations.
+// SHA-256 or SHA-384, eliminating per-call hmac.New/hash and labelAndSeed allocations.
 func PRFByHash(h crypto.Hash, secret []byte, label string, seed []byte, keyLen int) []byte {
 	if h != crypto.SHA256 && h != crypto.SHA384 {
 		return PRF(h.New, secret, label, seed, keyLen)
 	}
-	labelAndSeed := hkdf.GetBufOrMake(len(label) + len(seed))
-	defer func() {
-		clear(labelAndSeed)
-		hkdf.PutBufIfSet(labelAndSeed)
-	}()
-	copy(labelAndSeed, label)
-	copy(labelAndSeed[len(label):], seed)
-
 	result := make([]byte, keyLen)
-	hkdf.TLS12PHash(h, result, secret, labelAndSeed)
+	hkdf.TLS12PHashLabel(h, result, secret, label, seed)
 	return result
 }
 

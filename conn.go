@@ -1373,10 +1373,19 @@ func (c *Conn) unmarshalHandshakeMessage(data []byte, transcript transcriptHash)
 		return nil, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 	}
 
-	// The handshake message unmarshalers
-	// expect to be able to keep references to data,
-	// so pass in a fresh copy that won't be overwritten.
-	data = append([]byte(nil), data...)
+	// Most handshake message unmarshalers keep slices into data across
+	// subsequent readHandshake calls; copy data only for types that retain
+	// aliases beyond immediate consumption.
+	switch m.(type) {
+	case *utlsCompressedCertificateMsg,
+		*encryptedExtensionsMsg,
+		*keyUpdateMsg,
+		*helloRequestMsg,
+		*serverHelloDoneMsg,
+		*endOfEarlyDataMsg:
+	default:
+		data = append([]byte(nil), data...)
+	}
 
 	if !m.unmarshal(data) {
 		return nil, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))

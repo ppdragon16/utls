@@ -910,15 +910,20 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 
 	// [UTLS SECTION BEGINS]
 	var skipWritingCertToTranscript bool = false
+	var decompressedCertBuf []byte
 	if hs.uconn != nil {
-		processedMsg, err := hs.utlsReadServerCertificate(msg)
+		processedMsg, decompBuf, err := hs.utlsReadServerCertificate(msg)
 		if err != nil {
 			return err
 		}
 		if processedMsg != nil {
 			skipWritingCertToTranscript = true
 			msg = processedMsg // msg is now a processed-by-extension certificateMsg
+			decompressedCertBuf = decompBuf
 		}
+	}
+	if decompressedCertBuf != nil {
+		defer putBuf(decompressedCertBuf)
 	}
 	// [UTLS SECTION ENDS]
 
@@ -939,8 +944,21 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	}
 	// [UTLS SECTION ENDS]
 
-	c.scts = certMsg.certificate.SignedCertificateTimestamps
-	c.ocspResponse = certMsg.certificate.OCSPStaple
+	if decompressedCertBuf != nil {
+		if len(certMsg.certificate.SignedCertificateTimestamps) > 0 {
+			scts := make([][]byte, len(certMsg.certificate.SignedCertificateTimestamps))
+			for i, sct := range certMsg.certificate.SignedCertificateTimestamps {
+				scts[i] = bytes.Clone(sct)
+			}
+			c.scts = scts
+		} else {
+			c.scts = nil
+		}
+		c.ocspResponse = bytes.Clone(certMsg.certificate.OCSPStaple)
+	} else {
+		c.scts = certMsg.certificate.SignedCertificateTimestamps
+		c.ocspResponse = certMsg.certificate.OCSPStaple
+	}
 
 	if err := c.verifyServerCertificate(certMsg.certificate.Certificate); err != nil {
 		return err

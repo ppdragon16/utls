@@ -366,6 +366,13 @@ func ExpandTLS13LabelFromTranscript(h crypto.Hash, secret []byte, label string, 
 // TLS12PHash implements TLS 1.2 P_hash (RFC 5246, Section 5) using a single
 // pooled hkdfState and one HMAC key schedule initialization (0 allocations).
 func TLS12PHash(h crypto.Hash, result, secret, seed []byte) {
+	TLS12PHashLabel(h, result, secret, "", seed)
+}
+
+// TLS12PHashLabel implements TLS 1.2 P_hash(secret, label || seed) by streaming
+// label and seed directly into the pooled HMAC state without allocating or
+// copying a concatenated labelAndSeed buffer.
+func TLS12PHashLabel(h crypto.Hash, result, secret []byte, label string, seed []byte) {
 	if len(result) == 0 {
 		return
 	}
@@ -376,15 +383,28 @@ func TLS12PHash(h crypto.Hash, result, secret, seed []byte) {
 	st := getState(kind)
 	st.initKey(secret, blockSize)
 
-	// A(1) = HMAC(secret, seed)
+	// A(1) = HMAC(secret, label || seed)
 	a := st.prev[:hashLen]
-	st.hmacWithKeyInto(kind, seed, a)
+	st.h.Reset()
+	st.h.Write(st.ipad[:blockSize])
+	if len(label) > 0 {
+		st.h.Write([]byte(label))
+	}
+	st.h.Write(seed)
+	innerSum := st.h.Sum(st.digest[:0])
+	st.h.Reset()
+	st.h.Write(st.opad[:blockSize])
+	st.h.Write(innerSum)
+	st.h.Sum(a[:0])
 
 	for len(result) > 0 {
-		// P_hash chunk = HMAC(secret, A(i) || seed)
+		// P_hash chunk = HMAC(secret, A(i) || label || seed)
 		st.h.Reset()
 		st.h.Write(st.ipad[:blockSize])
 		st.h.Write(a)
+		if len(label) > 0 {
+			st.h.Write([]byte(label))
+		}
 		st.h.Write(seed)
 		innerSum := st.h.Sum(st.digest[:0])
 
@@ -405,6 +425,90 @@ func TLS12PHash(h crypto.Hash, result, secret, seed []byte) {
 	}
 
 	putState(st, kind)
+}
+
+// HPKELabeledExtractInto computes HKDF-Extract(salt, "HPKE-v1" || suiteID || label || inputKey)
+// directly into dst[:hashLen] by streaming inputs into a pooled hkdfState without
+// allocating an intermediate labeled_ikm buffer.
+func HPKELabeledExtractInto(h crypto.Hash, dst, suiteID, salt []byte, label string, inputKey []byte) []byte {
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+	blockSize := kind.blockSize()
+	if cap(dst) < hashLen {
+		dst = make([]byte, hashLen)
+	} else {
+		dst = dst[:hashLen]
+	}
+
+	st := getState(kind)
+	st.initKey(salt, blockSize)
+
+	st.h.Reset()
+	st.h.Write(st.ipad[:blockSize])
+	st.h.Write([]byte("HPKE-v1"))
+	st.h.Write(suiteID)
+	st.h.Write([]byte(label))
+	st.h.Write(inputKey)
+	innerSum := st.h.Sum(st.digest[:0])
+
+	st.h.Reset()
+	st.h.Write(st.opad[:blockSize])
+	st.h.Write(innerSum)
+	out := st.h.Sum(dst[:0])
+	putState(st, kind)
+	return out
+}
+
+// HPKELabeledExpandInto computes HKDF-Expand(prk, I2OSP(length,2) || "HPKE-v1" || suiteID || label || info, length)
+// directly into dst[:length] using a pooled hkdfState without allocating an
+// intermediate labeled_info buffer.
+func HPKELabeledExpandInto(h crypto.Hash, dst, suiteID, prk []byte, label string, info []byte, length uint16) []byte {
+	out := dst[:length]
+	if length == 0 {
+		return out
+	}
+	kind := hashKindForHash(h)
+	hashLen := kind.size()
+	blockSize := kind.blockSize()
+	n := (int(length) + hashLen - 1) / hashLen
+	if n > 255 {
+		panic("hkdf: requested key length too large")
+	}
+
+	st := getState(kind)
+	st.initKey(prk, blockSize)
+
+	var lenBytes [2]byte
+	lenBytes[0] = byte(length >> 8)
+	lenBytes[1] = byte(length)
+
+	var prev []byte
+	for i := 1; i <= n; i++ {
+		st.h.Reset()
+		st.h.Write(st.ipad[:blockSize])
+		if len(prev) > 0 {
+			st.h.Write(prev)
+		}
+		st.h.Write(lenBytes[:])
+		st.h.Write([]byte("HPKE-v1"))
+		st.h.Write(suiteID)
+		st.h.Write([]byte(label))
+		if len(info) > 0 {
+			st.h.Write(info)
+		}
+		st.ctr[0] = byte(i)
+		st.h.Write(st.ctr[:1])
+		innerSum := st.h.Sum(st.digest[:0])
+
+		st.h.Reset()
+		st.h.Write(st.opad[:blockSize])
+		st.h.Write(innerSum)
+		prev = st.h.Sum(st.prev[:0])
+		copy(out[(i-1)*hashLen:], prev)
+	}
+
+	putState(st, kind)
+	return out
 }
 
 // ExpandTLS13Exporter computes HKDF-Expand-Label(secret, "exporter", H(context), length)

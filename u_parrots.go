@@ -2954,7 +2954,7 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 						return err
 					}
 
-					keyShareData := make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
+					keyShareData := uconn.mlkemKeyShareBuf[:]
 					if curveID == X25519Kyber768Draft00 {
 						copy(keyShareData, ecdheKey.PublicKey().Bytes())
 						copy(keyShareData[x25519PublicKeySize:], mlkemKey.EncapsulationKey().Bytes())

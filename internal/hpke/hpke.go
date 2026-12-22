@@ -27,17 +27,7 @@ type hkdfKDF struct {
 }
 
 func (kdf *hkdfKDF) labeledExtractInto(dst, sid, salt []byte, label string, inputKey []byte) []byte {
-	buf := hkdf.GetBufOrMake(7 + len(sid) + len(label) + len(inputKey))
-	defer func() {
-		clear(buf)
-		hkdf.PutBufIfSet(buf)
-	}()
-	labeledIKM := buf[:0]
-	labeledIKM = append(labeledIKM, "HPKE-v1"...)
-	labeledIKM = append(labeledIKM, sid...)
-	labeledIKM = append(labeledIKM, label...)
-	labeledIKM = append(labeledIKM, inputKey...)
-	return hkdf.ExtractInto(kdf.hash, dst[:0], labeledIKM, salt)
+	return hkdf.HPKELabeledExtractInto(kdf.hash, dst[:0], sid, salt, label, inputKey)
 }
 
 func (kdf *hkdfKDF) LabeledExtract(sid []byte, salt []byte, label string, inputKey []byte) []byte {
@@ -45,18 +35,7 @@ func (kdf *hkdfKDF) LabeledExtract(sid []byte, salt []byte, label string, inputK
 }
 
 func (kdf *hkdfKDF) labeledExpandInto(dst, suiteID, randomKey []byte, label string, info []byte, length uint16) []byte {
-	buf := hkdf.GetBufOrMake(2 + 7 + len(suiteID) + len(label) + len(info))
-	defer func() {
-		clear(buf)
-		hkdf.PutBufIfSet(buf)
-	}()
-	labeledInfo := buf[:0]
-	labeledInfo = byteorder.BEAppendUint16(labeledInfo, length)
-	labeledInfo = append(labeledInfo, "HPKE-v1"...)
-	labeledInfo = append(labeledInfo, suiteID...)
-	labeledInfo = append(labeledInfo, label...)
-	labeledInfo = append(labeledInfo, info...)
-	return hkdf.ExpandBytesInto(kdf.hash, dst[:length], randomKey, labeledInfo)
+	return hkdf.HPKELabeledExpandInto(kdf.hash, dst, suiteID, randomKey, label, info, length)
 }
 
 func (kdf *hkdfKDF) LabeledExpand(suiteID []byte, randomKey []byte, label string, info []byte, length uint16) []byte {
@@ -126,6 +105,7 @@ func (dh *dhKEM) encapInto(dst []byte, pubRecipient *ecdh.PublicKey) (sharedSecr
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(dhVal)
 	encPubEph := privEph.PublicKey().Bytes()
 
 	encPubRecip := pubRecipient.Bytes()
@@ -157,6 +137,7 @@ func (dh *dhKEM) decapInto(dst, encPubEph []byte, secRecipient *ecdh.PrivateKey)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(dhVal)
 	encPubRecip := secRecipient.PublicKey().Bytes()
 	var kemBuf [64]byte
 	var kemContext []byte

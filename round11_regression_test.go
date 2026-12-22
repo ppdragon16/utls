@@ -213,3 +213,80 @@ func TestDecodeInnerClientHelloRejectsDuplicateAndEmptyOuterExtensions(t *testin
 		t.Fatal("decodeInnerClientHello accepted empty ech_outer_extensions list, want error")
 	}
 }
+
+func TestRemoveSNIExtensionAfterApplyPreset(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+	uc := UClient(c, &Config{ServerName: "secret.example.com", InsecureSkipVerify: true}, HelloCustom)
+	spec := &ClientHelloSpec{
+		CipherSuites: []uint16{TLS_AES_128_GCM_SHA256},
+		Extensions: []TLSExtension{
+			&SNIExtension{ServerName: "secret.example.com"},
+			&SupportedVersionsExtension{Versions: []uint16{VersionTLS13}},
+			&SupportedCurvesExtension{Curves: []CurveID{X25519}},
+			&KeyShareExtension{KeyShares: []KeyShare{{Group: X25519}}},
+		},
+	}
+	if err := uc.ApplyPreset(spec); err != nil {
+		t.Fatalf("ApplyPreset: %v", err)
+	}
+	if err := uc.RemoveSNIExtension(); err != nil {
+		t.Fatalf("RemoveSNIExtension: %v", err)
+	}
+	for _, ext := range uc.Extensions {
+		if _, ok := ext.(*SNIExtension); ok {
+			t.Fatal("SNIExtension still present after RemoveSNIExtension() post-ApplyPreset")
+		}
+	}
+	if uc.HandshakeState.Hello.ServerName != "" {
+		t.Fatalf("Hello.ServerName = %q, want empty", uc.HandshakeState.Hello.ServerName)
+	}
+}
+
+func TestLRUSessionCacheDeleteMissingKeyDoesNotEvict(t *testing.T) {
+	cache := NewLRUClientSessionCache(1)
+	live := &ClientSessionState{session: &SessionState{version: VersionTLS13}}
+	cache.Put("live.example.com", live)
+	cache.Put("missing.example.com", nil)
+
+	if got, ok := cache.Get("live.example.com"); !ok || got != live {
+		t.Fatalf("live entry evicted by Put(missing, nil): got (%v, %v)", got, ok)
+	}
+	if got, ok := cache.Get("missing.example.com"); ok || got != nil {
+		t.Fatalf("missing entry inserted as nil tombstone: got (%v, %v)", got, ok)
+	}
+}
+
+func TestParseECHExtRejectsTrailingBytes(t *testing.T) {
+	valid, err := generateOuterECHExt(1, 0x0001, 0x0001, make([]byte, 32), make([]byte, 16))
+	if err != nil {
+		t.Fatalf("generateOuterECHExt: %v", err)
+	}
+	withTrailing := append(append([]byte(nil), valid...), 0xaa)
+	if _, _, _, _, _, err := parseECHExt(withTrailing); err == nil {
+		t.Fatal("parseECHExt accepted outer ECH extension with trailing garbage bytes")
+	}
+}
+
+func TestEnableWeakCiphersPreservesOldChaCha20(t *testing.T) {
+	orig := utlsSupportedCipherSuites
+	defer func() { utlsSupportedCipherSuites = orig }()
+
+	EnableWeakCiphers()
+	var foundRSA, foundECDSA, foundWeak bool
+	for _, cs := range utlsSupportedCipherSuites {
+		switch cs.id {
+		case OLD_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+			foundRSA = true
+		case OLD_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:
+			foundECDSA = true
+		case DISABLED_TLS_RSA_WITH_AES_256_CBC_SHA256:
+			foundWeak = true
+		}
+	}
+	if !foundRSA || !foundECDSA || !foundWeak {
+		t.Fatalf("EnableWeakCiphers missing suites: rsaChaCha=%v ecdsaChaCha=%v weak=%v", foundRSA, foundECDSA, foundWeak)
+	}
+}
+

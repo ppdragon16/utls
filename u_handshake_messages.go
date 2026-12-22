@@ -5,6 +5,8 @@
 package tls
 
 import (
+	"bytes"
+
 	"github.com/refraction-networking/utls/cryptobyte"
 )
 
@@ -78,7 +80,7 @@ func (m *encryptedExtensionsMsg) utlsUnmarshal(extension uint16, extData cryptob
 		fallthrough
 	case utlsExtensionApplicationSettingsNew:
 		m.utls.applicationSettingsCodepoint = extension
-		m.utls.applicationSettings = []byte(extData)
+		m.utls.applicationSettings = bytes.Clone(extData)
 	}
 	return true // success/unknown extension
 }

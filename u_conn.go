@@ -7,6 +7,7 @@ package tls
 import (
 	"context"
 	"crypto/cipher"
+	"crypto/mlkem"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -77,8 +78,9 @@ type UConn struct {
 	serverHelloVal      PubServerHelloMsg
 	suite13Val          PubCipherSuiteTLS13
 	sessionCtrlVal      sessionController
-	keyShareKeysVal     KeySharePrivateKeys
-	randBuf             [64 + 2*ssl_grease_last_index]byte
+	keyShareKeysVal  KeySharePrivateKeys
+	randBuf          [64 + 2*ssl_grease_last_index]byte
+	mlkemKeyShareBuf [mlkem.EncapsulationKeySize768 + x25519PublicKeySize]byte
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -343,6 +345,10 @@ func (uconn *UConn) RemoveSNIExtension() error {
 		return fmt.Errorf("cannot call RemoveSNIExtension on a UConn with a HelloGolang ClientHelloID")
 	}
 	uconn.omitSNIExtension = true
+	if uconn.presetApplied {
+		uconn.removeSNIExtension()
+		uconn.HandshakeState.Hello.ServerName = ""
+	}
 	return nil
 }
 

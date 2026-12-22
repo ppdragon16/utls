@@ -57,6 +57,7 @@ type GREASEEncryptedClientHelloExtension struct {
 	// extra heap allocations without aliasing mutable package globals.
 	defaultCipherSuites [1]HPKESymmetricCipherSuite
 	defaultPayloadLens  [4]uint16
+	defaultRandBuf      [280]byte
 
 	UnimplementedECHExtension
 }
@@ -111,7 +112,11 @@ func (g *GREASEEncryptedClientHelloExtension) init() error {
 
 		var buf []byte
 		if totalRand := selBytes + encapBytes + maxPayloadBytes; totalRand > 0 {
-			buf = make([]byte, totalRand)
+			if totalRand <= len(g.defaultRandBuf) {
+				buf = g.defaultRandBuf[:totalRand]
+			} else {
+				buf = make([]byte, totalRand)
+			}
 			if _, err := rand.Read(buf); err != nil {
 				initErr = fmt.Errorf("tls: generating grease ech random bytes: %w", err)
 				return

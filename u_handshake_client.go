@@ -22,7 +22,7 @@ import (
 
 // This function is called by (*clientHandshakeStateTLS13).readServerCertificate()
 // to retrieve the certificate out of a message read by (*Conn).readHandshake()
-func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (processedMsg any, err error) {
+func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (processedMsg any, decompressedBuf []byte, err error) {
 	for _, ext := range hs.uconn.Extensions {
 		switch ext.(type) {
 		case *UtlsCompressCertExtension:
@@ -31,13 +31,13 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (process
 				compressedCertMsg, ok := msg.(*utlsCompressedCertificateMsg)
 				if ok {
 					if err = transcriptMsg(compressedCertMsg, hs.transcript); err != nil {
-						return nil, err
+						return nil, nil, err
 					}
-					msg, err = hs.decompressCert(*compressedCertMsg)
+					msg, decompressedBuf, err = hs.decompressCertPooled(*compressedCertMsg)
 					if err != nil {
-						return nil, fmt.Errorf("tls: failed to decompress certificate message: %w", err)
+						return nil, nil, fmt.Errorf("tls: failed to decompress certificate message: %w", err)
 					} else {
-						return msg, nil
+						return msg, decompressedBuf, nil
 					}
 				}
 			}
@@ -45,7 +45,7 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (process
 			continue
 		}
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 var (
@@ -54,8 +54,15 @@ var (
 	zstdCertDecoderPool  sync.Pool
 )
 
-// called by (*clientHandshakeStateTLS13).utlsReadServerCertificate() when UtlsCompressCertExtension is used
 func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateMsg) (*certificateMsgTLS13, error) {
+	certMsg, _, err := hs.decompressCertPooled(m)
+	return certMsg, err
+}
+
+// called by (*clientHandshakeStateTLS13).utlsReadServerCertificate() when UtlsCompressCertExtension is used.
+// On success, the caller owns the returned pooled rawMsg buffer and must return it via putBuf once
+// certificate verification completes (and after cloning any retained OCSP/SCT slices).
+func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertificateMsg) (certMsg *certificateMsgTLS13, rawMsg []byte, err error) {
 	var (
 		decompressed io.Reader
 		compressed   bytes.Reader
@@ -73,17 +80,23 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 	}
 	if !supportedAlg {
 		c.sendAlert(alertBadCertificate)
-		return nil, fmt.Errorf("unadvertised algorithm (%d)", m.algorithm)
+		return nil, nil, fmt.Errorf("unadvertised algorithm (%d)", m.algorithm)
 	}
 
 	// Enforce the uncompressed length limit BEFORE acquiring any decompressor
 	// so malicious inputs cannot trigger large allocations or poison pools.
 	if m.uncompressedLength > maxHandshakeCertificateMsg {
 		c.sendAlert(alertBadCertificate)
-		return nil, fmt.Errorf("uncompressed certificate length (%d) exceeds maximum (%d)", m.uncompressedLength, maxHandshakeCertificateMsg)
+		return nil, nil, fmt.Errorf("uncompressed certificate length (%d) exceeds maximum (%d)", m.uncompressedLength, maxHandshakeCertificateMsg)
 	}
 
-	rawMsg := make([]byte, m.uncompressedLength+4) // +4 for message type and uint24 length field
+	rawMsg = getBuf(int(m.uncompressedLength) + 4) // +4 for message type and uint24 length field
+	defer func() {
+		if err != nil && rawMsg != nil {
+			putBuf(rawMsg)
+			rawMsg = nil
+		}
+	}()
 	rawMsg[0] = typeCertificate
 	rawMsg[1] = uint8(m.uncompressedLength >> 16)
 	rawMsg[2] = uint8(m.uncompressedLength >> 8)
@@ -92,9 +105,9 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 	switch CertCompressionAlgo(m.algorithm) {
 	case CertCompressionBrotli:
 		br := brotliCertReaderPool.Get().(*brotli.Reader)
-		if err := br.Reset(&compressed); err != nil {
+		if err = br.Reset(&compressed); err != nil {
 			c.sendAlert(alertBadCertificate)
-			return nil, fmt.Errorf("failed to reset brotli reader: %w", err)
+			return nil, nil, fmt.Errorf("failed to reset brotli reader: %w", err)
 		}
 		var brOK bool
 		defer func() {
@@ -104,8 +117,8 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		}()
 		decompressed = br
 
-		if err := readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
-			return nil, err
+		if err = readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
+			return nil, nil, err
 		}
 		brOK = true
 
@@ -113,16 +126,15 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		var rc io.ReadCloser
 		if v := zlibCertReaderPool.Get(); v != nil {
 			rc = v.(io.ReadCloser)
-			if err := rc.(zlib.Resetter).Reset(&compressed, nil); err != nil {
+			if err = rc.(zlib.Resetter).Reset(&compressed, nil); err != nil {
 				c.sendAlert(alertBadCertificate)
-				return nil, fmt.Errorf("failed to open zlib reader: %w", err)
+				return nil, nil, fmt.Errorf("failed to open zlib reader: %w", err)
 			}
 		} else {
-			var err error
 			rc, err = zlib.NewReader(&compressed)
 			if err != nil {
 				c.sendAlert(alertBadCertificate)
-				return nil, fmt.Errorf("failed to open zlib reader: %w", err)
+				return nil, nil, fmt.Errorf("failed to open zlib reader: %w", err)
 			}
 		}
 		var rcOK bool
@@ -134,8 +146,8 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		}()
 		decompressed = rc
 
-		if err := readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
-			return nil, err
+		if err = readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
+			return nil, nil, err
 		}
 		rcOK = true
 
@@ -144,7 +156,6 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		if v := zstdCertDecoderPool.Get(); v != nil {
 			dec = v.(*zstd.Decoder)
 		} else {
-			var err error
 			dec, err = zstd.NewReader(
 				nil,
 				zstd.WithDecoderConcurrency(1),
@@ -154,7 +165,7 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 			)
 			if err != nil {
 				c.sendAlert(alertBadCertificate)
-				return nil, fmt.Errorf("failed to open zstd reader: %w", err)
+				return nil, nil, fmt.Errorf("failed to open zstd reader: %w", err)
 			}
 		}
 		// DecodeAll writes directly into dst without allocating a streaming
@@ -162,16 +173,18 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		// capacity cap strictly bounds decoded output to m.uncompressedLength
 		// (<= maxHandshakeCertificateMsg) while still allowing standard RFC 8879
 		// streaming zstd frames with up to an 8 MiB Window_Descriptor.
-		out, err := dec.DecodeAll(m.compressedCertificateMessage, rawMsg[4:4:4+m.uncompressedLength])
+		var out []byte
+		out, err = dec.DecodeAll(m.compressedCertificateMessage, rawMsg[4:4:4+m.uncompressedLength])
 		if err != nil {
 			dec.Close()
 			c.sendAlert(alertBadCertificate)
-			return nil, err
+			return nil, nil, err
 		}
 		zstdCertDecoderPool.Put(dec)
 		if uint32(len(out)) != m.uncompressedLength {
 			c.sendAlert(alertBadCertificate)
-			return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", len(out), m.uncompressedLength)
+			err = fmt.Errorf("decompressed len (%d) does not match specified len (%d)", len(out), m.uncompressedLength)
+			return nil, nil, err
 		}
 		if len(out) > 0 && &out[0] != &rawMsg[4] {
 			copy(rawMsg[4:], out)
@@ -179,14 +192,16 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 
 	default:
 		c.sendAlert(alertBadCertificate)
-		return nil, fmt.Errorf("unsupported algorithm (%d)", m.algorithm)
+		err = fmt.Errorf("unsupported algorithm (%d)", m.algorithm)
+		return nil, nil, err
 	}
 
-	certMsg := new(certificateMsgTLS13)
+	certMsg = new(certificateMsgTLS13)
 	if !certMsg.unmarshal(rawMsg) {
-		return nil, c.sendAlert(alertUnexpectedMessage)
+		err = c.sendAlert(alertUnexpectedMessage)
+		return nil, nil, err
 	}
-	return certMsg, nil
+	return certMsg, rawMsg, nil
 }
 
 func readExactDecompressed(c *Conn, decompressed io.Reader, dst []byte, expected uint32) error {
@@ -768,14 +783,12 @@ func (c *UConn) echTranscriptMsg(outer *clientHelloMsg, echCtx *echClientContext
 		}
 	}
 
-	decodedInner, err := decodeInnerClientHello(outer, encodedInner)
+	reconBuf := getBuf(len(outer.original))
+	defer putBuf(reconBuf)
+	reconBytes, err := reconstructInnerClientHelloBytes(outer, encodedInner, reconBuf[:0])
 	if err != nil {
 		return err
 	}
-
-	if err := transcriptMsg(decodedInner, echCtx.innerTranscript); err != nil {
-		return err
-	}
-
+	echCtx.innerTranscript.Write(reconBytes)
 	return nil
 }

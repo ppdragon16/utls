@@ -756,15 +756,29 @@ func init() {
 // This option does not change the shape of parrots (i.e. same ciphers will be offered either way).
 // Must be called before establishing any connections.
 func EnableWeakCiphers() {
-	utlsSupportedCipherSuites = append(cipherSuites, []*cipherSuite{
+	weak := []*cipherSuite{
 		{DISABLED_TLS_RSA_WITH_AES_256_CBC_SHA256, 32, 32, 16, rsaKA,
 			suiteTLS12, cipherAES, macSHA256, nil},
-
 		{DISABLED_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384, 32, 48, 16, ecdheECDSAKA,
 			suiteECDHE | suiteECSign | suiteTLS12 | suiteSHA384, cipherAES, utlsMacSHA384, nil},
 		{DISABLED_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384, 32, 48, 16, ecdheRSAKA,
 			suiteECDHE | suiteTLS12 | suiteSHA384, cipherAES, utlsMacSHA384, nil},
-	}...)
+	}
+	out := make([]*cipherSuite, 0, len(utlsSupportedCipherSuites)+len(weak))
+	out = append(out, utlsSupportedCipherSuites...)
+	for _, w := range weak {
+		exists := false
+		for _, cur := range out {
+			if cur.id == w.id {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			out = append(out, w)
+		}
+	}
+	utlsSupportedCipherSuites = out
 }
 
 func mapSlice[T any, U any](slice []T, transform func(T) U) []U {

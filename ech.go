@@ -294,6 +294,27 @@ func extractRawExtensions(hello *clientHelloMsg) ([]rawExtension, error) {
 }
 
 func decodeInnerClientHello(outer *clientHelloMsg, encoded []byte) (*clientHelloMsg, error) {
+	reconBytes, err := reconstructInnerClientHelloBytes(outer, encoded, make([]byte, 0, len(outer.original)))
+	if err != nil {
+		return nil, err
+	}
+	inner := &clientHelloMsg{}
+	if !inner.unmarshal(reconBytes) {
+		return nil, errors.New("tls: invalid reconstructed inner client hello")
+	}
+
+	if !bytes.Equal(inner.encryptedClientHello, []byte{uint8(innerECHExt)}) {
+		return nil, errInvalidECHExt
+	}
+
+	if len(inner.supportedVersions) != 1 || (len(inner.supportedVersions) >= 1 && inner.supportedVersions[0] != VersionTLS13) {
+		return nil, errors.New("tls: client sent encrypted_client_hello extension and offered incompatible versions")
+	}
+
+	return inner, nil
+}
+
+func reconstructInnerClientHelloBytes(outer *clientHelloMsg, encoded []byte, dst []byte) ([]byte, error) {
 	// Reconstructing the inner client hello from its encoded form is somewhat
 	// complicated. It is missing its header (message type and length), session
 	// ID, and the extensions may be compressed. Since we need to put the
@@ -328,7 +349,7 @@ func decodeInnerClientHello(outer *clientHelloMsg, encoded []byte) (*clientHello
 		return nil, err
 	}
 
-	recon := cryptobyte.NewBuilder(make([]byte, 0, len(outer.original)))
+	recon := cryptobyte.NewBuilder(dst)
 	recon.AddUint8(typeClientHello)
 	recon.AddUint24LengthPrefixed(func(recon *cryptobyte.Builder) {
 		recon.AddBytes(versionAndRandom)
@@ -391,28 +412,16 @@ func decodeInnerClientHello(outer *clientHelloMsg, encoded []byte) (*clientHello
 		})
 	})
 
-	reconBytes, err := recon.Bytes()
-	if err != nil {
-		return nil, err
-	}
-	inner := &clientHelloMsg{}
-	if !inner.unmarshal(reconBytes) {
-		return nil, errors.New("tls: invalid reconstructed inner client hello")
-	}
-
-	if !bytes.Equal(inner.encryptedClientHello, []byte{uint8(innerECHExt)}) {
-		return nil, errInvalidECHExt
-	}
-
-	if len(inner.supportedVersions) != 1 || (len(inner.supportedVersions) >= 1 && inner.supportedVersions[0] != VersionTLS13) {
-		return nil, errors.New("tls: client sent encrypted_client_hello extension and offered incompatible versions")
-	}
-
-	return inner, nil
+	return recon.Bytes()
 }
 
 func decryptECHPayload(context *hpke.Receipient, hello, payload []byte) ([]byte, error) {
-	outerAAD := bytes.Replace(hello[4:], payload, make([]byte, len(payload)), 1)
+	outerAAD := hkdf.GetBufOrMake(len(hello) - 4)
+	defer hkdf.PutBufIfSet(outerAAD)
+	copy(outerAAD, hello[4:])
+	if idx := bytes.Index(outerAAD, payload); idx >= 0 {
+		clear(outerAAD[idx : idx+len(payload)])
+	}
 	return context.Open(outerAAD, payload)
 }
 
@@ -517,9 +526,7 @@ const (
 )
 
 func parseECHExt(ext []byte) (echType echExtType, cs echCipher, configID uint8, encap []byte, payload []byte, err error) {
-	data := make([]byte, len(ext))
-	copy(data, ext)
-	s := cryptobyte.String(data)
+	s := cryptobyte.String(ext)
 	var echInt uint8
 	if !s.ReadUint8(&echInt) {
 		err = errMalformedECHExt
@@ -553,7 +560,7 @@ func parseECHExt(ext []byte) (echType echExtType, cs echCipher, configID uint8, 
 		err = errMalformedECHExt
 		return
 	}
-	if !readUint16LengthPrefixed(&s, &payload) {
+	if !readUint16LengthPrefixed(&s, &payload) || !s.Empty() {
 		err = errMalformedECHExt
 		return
 	}

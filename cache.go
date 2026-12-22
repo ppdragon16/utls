@@ -5,6 +5,7 @@
 package tls
 
 import (
+	"bytes"
 	"crypto/x509"
 	"runtime"
 	"sync"
@@ -174,7 +175,7 @@ func (cc *certCache) newCert(der []byte) (*cacheEntry, error) {
 	}
 	s.mu.RUnlock()
 
-	cert, err := x509.ParseCertificate(der)
+	cert, err := x509.ParseCertificate(bytes.Clone(der))
 	if err != nil {
 		return nil, err
 	}
