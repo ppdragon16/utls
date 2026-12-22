@@ -220,7 +220,7 @@ func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, e
 
 // func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, error) {
 func encodeInnerClientHelloReorderOuterExts(inner *clientHelloMsg, maxNameLength int, outerExts []uint16) ([]byte, error) { // uTLS
-	b := cryptobyte.NewBuilder(make([]byte, 0, 256))
+	b := cryptobyte.NewBuilder(make([]byte, 0, 512))
 	if err := inner.marshalMsgReorderOuterExtsTo(b, true, outerExts); err != nil {
 		return nil, err
 	}
@@ -267,7 +267,7 @@ type rawExtension struct {
 	data    []byte
 }
 
-func extractRawExtensions(hello *clientHelloMsg) ([]rawExtension, error) {
+func extractRawExtensionsInto(hello *clientHelloMsg, rawExtensions []rawExtension) ([]rawExtension, error) {
 	s := cryptobyte.String(hello.original)
 	if !s.Skip(4+2+32) || // header, version, random
 		!skipUint8LengthPrefixed(&s) || // session ID
@@ -275,7 +275,6 @@ func extractRawExtensions(hello *clientHelloMsg) ([]rawExtension, error) {
 		!skipUint8LengthPrefixed(&s) { // compression methods
 		return nil, errors.New("tls: malformed outer client hello")
 	}
-	rawExtensions := make([]rawExtension, 0, 20)
 	var extensions cryptobyte.String
 	if !s.ReadUint16LengthPrefixed(&extensions) {
 		return nil, errors.New("tls: malformed outer client hello")
@@ -344,7 +343,8 @@ func reconstructInnerClientHelloBytes(outer *clientHelloMsg, encoded []byte, dst
 		}
 	}
 
-	rawOuterExts, err := extractRawExtensions(outer)
+	var rawOuterExtsBuf [32]rawExtension
+	rawOuterExts, err := extractRawExtensionsInto(outer, rawOuterExtsBuf[:0])
 	if err != nil {
 		return nil, err
 	}

@@ -314,22 +314,32 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// The first ClientHello gets double-hashed into the transcript upon a
 	// HelloRetryRequest. (The idea is that the server might offload transcript
 	// storage to the client in the cookie.) See RFC 8446, Section 4.4.1.
-	outerCHHash := hs.transcript.Sum(nil)
+	outerHashBuf := digest64Pool.Get().(*[64]byte)
+	defer digest64Pool.Put(outerHashBuf)
+	outerMsgHash := hs.transcript.Sum(outerHashBuf[:4])
+	outerMsgHash[0] = typeMessageHash
+	outerMsgHash[1] = 0
+	outerMsgHash[2] = 0
+	outerMsgHash[3] = uint8(len(outerMsgHash) - 4)
 	hs.transcript.Reset()
-	hs.transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(outerCHHash))})
-	hs.transcript.Write(outerCHHash)
+	hs.transcript.Write(outerMsgHash)
 	if err := transcriptMsg(hs.serverHello, hs.transcript); err != nil {
 		return err
 	}
 
 	var isInnerHello bool
-	var innerCHHash []byte
+	var innerMsgHash []byte
 	hello := hs.hello
 	if hs.echContext != nil {
-		innerCHHash = hs.echContext.innerTranscript.Sum(nil)
+		innerHashBuf := digest64Pool.Get().(*[64]byte)
+		defer digest64Pool.Put(innerHashBuf)
+		innerMsgHash = hs.echContext.innerTranscript.Sum(innerHashBuf[:4])
+		innerMsgHash[0] = typeMessageHash
+		innerMsgHash[1] = 0
+		innerMsgHash[2] = 0
+		innerMsgHash[3] = uint8(len(innerMsgHash) - 4)
 		hs.echContext.innerTranscript.Reset()
-		hs.echContext.innerTranscript.Write([]byte{typeMessageHash, 0, 0, uint8(len(innerCHHash))})
-		hs.echContext.innerTranscript.Write(innerCHHash)
+		hs.echContext.innerTranscript.Write(innerMsgHash)
 
 		if hs.serverHello.encryptedClientHello != nil {
 			if len(hs.serverHello.encryptedClientHello) != 8 {
@@ -474,12 +484,11 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 
 			transcript := PooledHashNew(hs.suite.hash)
 			defer PooledHashPut(transcript)
-			chHash := outerCHHash
+			msgHash := outerMsgHash
 			if isInnerHello {
-				chHash = innerCHHash
+				msgHash = innerMsgHash
 			}
-			transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(chHash))})
-			transcript.Write(chHash)
+			transcript.Write(msgHash)
 			if err := transcriptMsg(hs.serverHello, transcript); err != nil {
 				return err
 			}
@@ -1165,12 +1174,22 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
 		return c.sendAlert(alertInternalError)
 	}
 
-	signed := signedMessage(sigHash, clientSignatureContext, hs.transcript)
+	var signedBuf *[64]byte
+	var signed []byte
+	if sigHash != directSigning {
+		signedBuf = digest64Pool.Get().(*[64]byte)
+		signed = signedMessageInto(signedBuf[:0], sigHash, clientSignatureContext, hs.transcript)
+	} else {
+		signed = signedMessage(sigHash, clientSignatureContext, hs.transcript)
+	}
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
 		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := cert.PrivateKey.(crypto.Signer).Sign(c.config.rand(), signed, signOpts)
+	if signedBuf != nil {
+		digest64Pool.Put(signedBuf)
+	}
 	if err != nil {
 		c.sendAlert(alertInternalError)
 		return errors.New("tls: failed to sign handshake: " + err.Error())
@@ -1187,11 +1206,10 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
 func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 	c := hs.c
 
-	finished := &finishedMsg{
-		verifyData: hs.suite.finishedHash(c.out.trafficSecret, hs.transcript),
-	}
+	var verifyBuf [64]byte
+	verifyData := hkdf.TLS13FinishedHashInto(hs.suite.hash, verifyBuf[:0], c.out.trafficSecret, hs.transcript)
 
-	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
+	if _, err := hs.c.writeFinishedRecord(verifyData, hs.transcript); err != nil {
 		return err
 	}
 

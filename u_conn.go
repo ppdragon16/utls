@@ -764,24 +764,33 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		return err
 	}
 
-	serializedOuter := uconn.HandshakeState.Hello.Raw
-	serializedOuter = serializedOuter[4:]
-	encryptedInner, err := ech.hpkeContext.Seal(serializedOuter, encodedInner)
-	if err != nil {
-		return err
-	}
-	if len(encryptedInner) == len(payloadPlaceholder) && extDataOff >= 0 {
-		// Patch the sealed payload into both outerECHExt and the already-marshaled
-		// ClientHelloOuter in place, avoiding a second full ClientHello marshal.
-		payloadOff := len(outerECHExt) - len(encryptedInner)
-		copy(outerECHExt[payloadOff:], encryptedInner)
-		copy(uconn.HandshakeState.Hello.Raw[extDataOff+payloadOff:extDataOff+len(outerECHExt)], encryptedInner)
-		ech.outerECHPayload = outerECHExt
-		return nil
-	}
-	outerECHExt, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
-	if err != nil {
-		return err
+	serializedOuter := uconn.HandshakeState.Hello.Raw[4:]
+	if extDataOff >= 0 && len(outerECHExt) >= len(payloadPlaceholder) {
+		// Seal directly into outerECHExt[payloadOff:payloadOff] (avoiding a heap
+		// ciphertext allocation) and mirror the sealed bytes into Hello.Raw.
+		payloadOff := len(outerECHExt) - len(payloadPlaceholder)
+		encryptedInner, err := ech.hpkeContext.SealInto(outerECHExt[payloadOff:payloadOff], serializedOuter, encodedInner)
+		if err != nil {
+			return err
+		}
+		if len(encryptedInner) == len(payloadPlaceholder) {
+			copy(uconn.HandshakeState.Hello.Raw[extDataOff+payloadOff:extDataOff+len(outerECHExt)], encryptedInner)
+			ech.outerECHPayload = outerECHExt
+			return nil
+		}
+		outerECHExt, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
+		if err != nil {
+			return err
+		}
+	} else {
+		encryptedInner, err := ech.hpkeContext.Seal(serializedOuter, encodedInner)
+		if err != nil {
+			return err
+		}
+		outerECHExt, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
+		if err != nil {
+			return err
+		}
 	}
 	ech.outerECHPayload = outerECHExt
 	uconn.Extensions[echExtIdx] = &GenericExtension{

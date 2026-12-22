@@ -1163,7 +1163,18 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 
 	var outScratch []byte
 	if len(data) > 0 {
-		outScratch = getBuf(recordHeaderLen + min(len(data), maxPlaintext) + 256)
+		overhead := 256
+		switch cipher := c.out.cipher.(type) {
+		case nil:
+			overhead = 0
+		case *xorNonceAEAD:
+			// TLS 1.3 adds 1B inner content type + AEAD tag; TLS 1.2 ChaCha20 adds tag.
+			overhead = 1 + cipher.Overhead()
+		case *prefixNonceAEAD:
+			// TLS 1.2 AES-GCM adds 8B explicit nonce + AEAD tag.
+			overhead = (aeadNonceLength - noncePrefixLength) + cipher.Overhead()
+		}
+		outScratch = getBuf(recordHeaderLen + min(len(data), maxPlaintext) + overhead)
 		defer putBuf(outScratch)
 	}
 
@@ -1210,6 +1221,37 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 	}
 
 	return n, nil
+}
+
+// writeFinishedRecord writes a TLS Finished handshake message directly from a
+// stack buffer without heap-allocating a finishedMsg struct.
+func (c *Conn) writeFinishedRecord(verifyData []byte, transcript transcriptHash) (int, error) {
+	c.out.Lock()
+	defer c.out.Unlock()
+
+	if len(verifyData) <= 60 {
+		var stackBuf [64]byte
+		stackBuf[0] = typeFinished
+		stackBuf[3] = byte(len(verifyData))
+		copy(stackBuf[4:], verifyData)
+		data := stackBuf[:4+len(verifyData)]
+		if transcript != nil {
+			transcript.Write(data)
+		}
+		return c.writeRecordLocked(recordTypeHandshake, data)
+	}
+	return c.writeHandshakeRecordLocked(&finishedMsg{verifyData: verifyData}, transcript)
+}
+
+func (c *Conn) writeHandshakeRecordLocked(msg handshakeMessage, transcript transcriptHash) (int, error) {
+	data, err := msg.marshal()
+	if err != nil {
+		return 0, err
+	}
+	if transcript != nil {
+		transcript.Write(data)
+	}
+	return c.writeRecordLocked(recordTypeHandshake, data)
 }
 
 // writeHandshakeRecord writes a handshake message to the connection and updates
@@ -1593,13 +1635,11 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
 		c.out.Lock()
 		defer c.out.Unlock()
 
-		msg := &keyUpdateMsg{}
-		msgBytes, err := msg.marshal()
-		if err != nil {
-			return err
-		}
-		_, err = c.writeRecordLocked(recordTypeHandshake, msgBytes)
-		if err != nil {
+		var msgBytes [5]byte
+		msgBytes[0] = typeKeyUpdate
+		msgBytes[3] = 1
+		// updateRequested = false -> msgBytes[4] = 0
+		if _, err := c.writeRecordLocked(recordTypeHandshake, msgBytes[:]); err != nil {
 			// Surface the error at the next write.
 			c.out.setErrorLocked(err)
 			return nil

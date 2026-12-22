@@ -9,6 +9,8 @@ import (
 	"container/list"
 	"context"
 	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -948,8 +950,9 @@ const (
 
 // ticketKey is the internal representation of a session ticket key.
 type ticketKey struct {
-	aesKey  [16]byte
-	hmacKey [16]byte
+	aesKey   [16]byte
+	hmacKey  [16]byte
+	aesBlock cipher.Block // pre-expanded AES key schedule; avoids aes.NewCipher per ticket
 	// created is the time at which this ticket key was created. See Config.ticketKeys.
 	created time.Time
 }
@@ -965,6 +968,7 @@ func (c *Config) ticketKeyFromBytes(b [32]byte) (key ticketKey) {
 	const legacyTicketKeyNameLen = 16
 	copy(key.aesKey[:], hashed[legacyTicketKeyNameLen:])
 	copy(key.hmacKey[:], hashed[legacyTicketKeyNameLen+len(key.aesKey):])
+	key.aesBlock, _ = aes.NewCipher(key.aesKey[:])
 	key.created = c.time()
 	return key
 }
@@ -1255,6 +1259,18 @@ func supportedVersionsFromMax(maxVersion uint16) []uint16 {
 		versions = append(versions, v)
 	}
 	return versions
+}
+
+// curvePreferencesReadOnly returns the supported curves without cloning the
+// default slice; callers must not mutate the returned slice.
+func (c *Config) curvePreferencesReadOnly(version uint16) []CurveID {
+	if c == nil || len(c.CurvePreferences) == 0 {
+		if version < VersionTLS13 {
+			return precomputedDefaultCurvePreferencesLegacy
+		}
+		return precomputedDefaultCurvePreferencesTLS13
+	}
+	return c.curvePreferences(version)
 }
 
 func (c *Config) curvePreferences(version uint16) []CurveID {

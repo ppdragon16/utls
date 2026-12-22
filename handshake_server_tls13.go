@@ -214,7 +214,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	// tier 2: non-PQ + client key share, tier 3: non-PQ without key share.
 	var selectedGroup CurveID
 	bestTier := 4
-	for _, group := range c.config.curvePreferences(c.vers) {
+	for _, group := range c.config.curvePreferencesReadOnly(c.vers) {
 		if !slices.Contains(hs.clientHello.supportedCurves, group) {
 			continue
 		}
@@ -459,7 +459,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 			return err
 		}
 		transcript.Write(clientHelloBytes)
-		pskBinder := hs.suite.finishedHash(binderKey, transcript)
+		var binderBuf [64]byte
+		pskBinder := hkdf.TLS13FinishedHashInto(hs.suite.hash, binderBuf[:0], binderKey, transcript)
 		PooledHashPut(transcript)
 		if !hmac.Equal(hs.clientHello.pskBinders[i], pskBinder) {
 			c.sendAlert(alertDecryptError)
@@ -596,10 +597,16 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) 
 	if err := transcriptMsg(hs.clientHello, hs.transcript); err != nil {
 		return nil, err
 	}
-	chHash := hs.transcript.Sum(nil)
+	hashBuf := digest64Pool.Get().(*[64]byte)
+	chHash := hs.transcript.Sum(hashBuf[:4])
+	hashLen := len(chHash) - 4
+	chHash[0] = typeMessageHash
+	chHash[1] = 0
+	chHash[2] = 0
+	chHash[3] = uint8(hashLen)
 	hs.transcript.Reset()
-	hs.transcript.Write([]byte{typeMessageHash, 0, 0, uint8(len(chHash))})
 	hs.transcript.Write(chHash)
+	digest64Pool.Put(hashBuf)
 
 	helloRetryRequest := &serverHelloMsg{
 		vers:              hs.hello.vers,
@@ -913,12 +920,22 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
 		return c.sendAlert(alertInternalError)
 	}
 
-	signed := signedMessage(sigHash, serverSignatureContext, hs.transcript)
+	var signedBuf *[64]byte
+	var signed []byte
+	if sigHash != directSigning {
+		signedBuf = digest64Pool.Get().(*[64]byte)
+		signed = signedMessageInto(signedBuf[:0], sigHash, serverSignatureContext, hs.transcript)
+	} else {
+		signed = signedMessage(sigHash, serverSignatureContext, hs.transcript)
+	}
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
 		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := hs.cert.PrivateKey.(crypto.Signer).Sign(c.config.rand(), signed, signOpts)
+	if signedBuf != nil {
+		digest64Pool.Put(signedBuf)
+	}
 	if err != nil {
 		public := hs.cert.PrivateKey.(crypto.Signer).Public()
 		if rsaKey, ok := public.(*rsa.PublicKey); ok && sigType == signatureRSAPSS &&
@@ -941,11 +958,10 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
 func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 	c := hs.c
 
-	finished := &finishedMsg{
-		verifyData: hs.suite.finishedHash(c.out.trafficSecret, hs.transcript),
-	}
+	var verifyBuf [64]byte
+	verifyData := hkdf.TLS13FinishedHashInto(hs.suite.hash, verifyBuf[:0], c.out.trafficSecret, hs.transcript)
 
-	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
+	if _, err := hs.c.writeFinishedRecord(verifyData, hs.transcript); err != nil {
 		return err
 	}
 
@@ -1012,11 +1028,19 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
 	c := hs.c
 
 	hs.clientFinished = hs.suite.finishedHash(c.in.trafficSecret, hs.transcript)
-	finishedMsg := &finishedMsg{
-		verifyData: hs.clientFinished,
-	}
-	if err := transcriptMsg(finishedMsg, hs.transcript); err != nil {
-		return err
+	if len(hs.clientFinished) <= 60 {
+		var stackBuf [64]byte
+		stackBuf[0] = typeFinished
+		stackBuf[3] = byte(len(hs.clientFinished))
+		copy(stackBuf[4:], hs.clientFinished)
+		hs.transcript.Write(stackBuf[:4+len(hs.clientFinished)])
+	} else {
+		finishedMsg := &finishedMsg{
+			verifyData: hs.clientFinished,
+		}
+		if err := transcriptMsg(finishedMsg, hs.transcript); err != nil {
+			return err
+		}
 	}
 
 	c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
@@ -1050,12 +1074,15 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 			return err
 		}
 	} else {
-		stateBytes, err := state.Bytes()
+		stateBuf := getBuf(256)[:0]
+		stateBytes, err := state.appendBytes(stateBuf)
 		if err != nil {
+			putBuf(stateBuf)
 			c.sendAlert(alertInternalError)
 			return err
 		}
 		m.label, err = c.config.encryptTicket(stateBytes, c.ticketKeys)
+		putBuf(stateBytes)
 		if err != nil {
 			return err
 		}
@@ -1065,11 +1092,11 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	// ticket_age_add is a random 32-bit value. See RFC 8446, section 4.6.1
 	// The value is not stored anywhere; we never need to check the ticket age
 	// because 0-RTT is not supported.
-	ageAdd := make([]byte, 4)
-	if _, err := c.config.rand().Read(ageAdd); err != nil {
+	var ageAdd [4]byte
+	if _, err := c.config.rand().Read(ageAdd[:]); err != nil {
 		return err
 	}
-	m.ageAdd = byteorder.LEUint32(ageAdd)
+	m.ageAdd = byteorder.LEUint32(ageAdd[:])
 
 	if earlyData {
 		// RFC 9001, Section 4.6.1

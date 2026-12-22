@@ -334,8 +334,12 @@ func (ctx *context) incrementNonce() {
 }
 
 func (s *Sender) Seal(aad, plaintext []byte) ([]byte, error) {
+	return s.SealInto(nil, aad, plaintext)
+}
+
+func (s *Sender) SealInto(dst, aad, plaintext []byte) ([]byte, error) {
 	var nonceBuf [16]byte
-	ciphertext := s.aead.Seal(nil, s.nextNonce(&nonceBuf), plaintext, aad)
+	ciphertext := s.aead.Seal(dst, s.nextNonce(&nonceBuf), plaintext, aad)
 	s.incrementNonce()
 	return ciphertext, nil
 }

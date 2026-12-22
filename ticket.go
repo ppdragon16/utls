@@ -107,7 +107,11 @@ type SessionState struct {
 // The specific encoding should be considered opaque and may change incompatibly
 // between Go versions.
 func (s *SessionState) Bytes() ([]byte, error) {
-	var b cryptobyte.Builder
+	return s.appendBytes(make([]byte, 0, 256))
+}
+
+func (s *SessionState) appendBytes(dst []byte) ([]byte, error) {
+	b := cryptobyte.NewBuilder(dst)
 	b.AddUint16(s.version)
 	if s.isClient {
 		b.AddUint8(2) // client
@@ -115,7 +119,7 @@ func (s *SessionState) Bytes() ([]byte, error) {
 		b.AddUint8(1) // server
 	}
 	b.AddUint16(s.cipherSuite)
-	addUint64(&b, s.createdAt)
+	addUint64(b, s.createdAt)
 	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
 		b.AddBytes(s.secret)
 	})
@@ -136,7 +140,7 @@ func (s *SessionState) Bytes() ([]byte, error) {
 	} else {
 		b.AddUint8(0)
 	}
-	marshalCertificate(&b, Certificate{
+	marshalCertificate(b, Certificate{
 		Certificate:                 certificatesToBytesSlice(s.peerCertificates),
 		OCSPStaple:                  s.ocspResponse,
 		SignedCertificateTimestamps: s.scts,
@@ -164,7 +168,7 @@ func (s *SessionState) Bytes() ([]byte, error) {
 	}
 	if s.isClient {
 		if s.version >= VersionTLS13 {
-			addUint64(&b, s.useBy)
+			addUint64(b, s.useBy)
 			b.AddUint32(s.ageAdd)
 		}
 	}
@@ -172,6 +176,9 @@ func (s *SessionState) Bytes() ([]byte, error) {
 }
 
 func certificatesToBytesSlice(certs []*x509.Certificate) [][]byte {
+	if len(certs) == 0 {
+		return nil
+	}
 	s := make([][]byte, 0, len(certs))
 	for _, c := range certs {
 		s = append(s, c.Raw)
@@ -339,9 +346,13 @@ func (c *Config) encryptTicket(state []byte, ticketKeys []ticketKey) ([]byte, er
 		return nil, err
 	}
 	key := ticketKeys[0]
-	block, err := aes.NewCipher(key.aesKey[:])
-	if err != nil {
-		return nil, errors.New("tls: failed to create cipher while encrypting ticket: " + err.Error())
+	block := key.aesBlock
+	if block == nil {
+		var err error
+		block, err = aes.NewCipher(key.aesKey[:])
+		if err != nil {
+			return nil, errors.New("tls: failed to create cipher while encrypting ticket: " + err.Error())
+		}
 	}
 	cipher.NewCTR(block, iv).XORKeyStream(ciphertext, state)
 
@@ -385,9 +396,13 @@ func (c *Config) decryptTicket(encrypted []byte, ticketKeys []ticketKey) []byte 
 			continue
 		}
 
-		block, err := aes.NewCipher(key.aesKey[:])
-		if err != nil {
-			return nil
+		block := key.aesBlock
+		if block == nil {
+			var err error
+			block, err = aes.NewCipher(key.aesKey[:])
+			if err != nil {
+				return nil
+			}
 		}
 		plaintext := make([]byte, len(ciphertext))
 		cipher.NewCTR(block, iv).XORKeyStream(plaintext, ciphertext)
