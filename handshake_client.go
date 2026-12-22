@@ -214,7 +214,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 
 	var ech *echClientContext
-	if c.config.EncryptedClientHelloConfigList != nil {
+	if len(c.config.EncryptedClientHelloConfigList) > 0 {
 		if c.config.MinVersion != 0 && c.config.MinVersion < VersionTLS13 {
 			return nil, nil, nil, errors.New("tls: MinVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
 		}
@@ -576,7 +576,7 @@ func (c *Conn) pickTLSVersion(serverHello *serverHelloMsg) error {
 	}
 
 	vers, ok := c.config.mutualVersion(roleClient, []uint16{peerVersion})
-	if !ok {
+	if !ok || (c.quic != nil && vers != VersionTLS13) {
 		c.sendAlert(alertProtocolVersion)
 		return fmt.Errorf("tls: server selected unsupported protocol version %x", peerVersion)
 	}
@@ -1160,7 +1160,7 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 
 	c.peerCertificates = certs
 
-	echRejected := c.config.EncryptedClientHelloConfigList != nil && !c.echAccepted
+	echRejected := len(c.config.EncryptedClientHelloConfigList) > 0 && !c.echAccepted
 	if echRejected {
 		if c.config.EncryptedClientHelloRejectionVerify != nil {
 			if err := c.config.EncryptedClientHelloRejectionVerify(c.connectionStateLocked()); err != nil {
@@ -1179,14 +1179,9 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			if c.config.InsecureSkipTimeVerify {
 				opts.CurrentTime = certs[0].NotAfter
 			}
-
-			if len(c.config.InsecureServerNameToVerify) != 0 {
-				if c.config.InsecureServerNameToVerify == "*" {
-					opts.DNSName = ""
-				} else {
-					opts.DNSName = c.config.InsecureServerNameToVerify
-				}
-			}
+			// Do not apply InsecureServerNameToVerify on ECH rejection: the
+			// server certificate MUST authenticate the ECH PublicName
+			// (c.serverName) before trusting RetryConfigList.
 			// [UTLS SECTION END]
 
 			for _, cert := range certs[1:] {

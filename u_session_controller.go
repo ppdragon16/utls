@@ -278,10 +278,14 @@ func (s *sessionController) overridePskExt(pskExt PreSharedKeyExtension) error {
 	}, PskExtInitialized)
 }
 
+func hasManualSessionTicket(ext ISessionTicketExtension) bool {
+	return ext != nil && (ext.IsInitialized() || len(ext.GetTicket()) > 0)
+}
+
 // overrideSessionTicketExt allows the user of utls to customize the session ticket extension.
 func (s *sessionController) overrideSessionTicketExt(sessionTicketExt ISessionTicketExtension) error {
 	panicOnNil("overrideExtension", sessionTicketExt)
-	if sessionTicketExt.IsInitialized() && len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
+	if hasManualSessionTicket(sessionTicketExt) && len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
 		return errors.New("utls: ECH does not support manual session ticket override")
 	}
 	if s.uconnRef.presetApplied {
@@ -335,10 +339,10 @@ func (s *sessionController) syncSessionExts() error {
 			uAssert(numSessionExt == 0, "tls: checkSessionExts failed: multiple ISessionTicketExtensions in the extension list")
 			if s.sessionTicketExt == nil {
 				// If there isn't a user-provided session ticket extension, use the one from the spec
+				if hasManualSessionTicket(ext) && len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
+					return errors.New("utls: ECH does not support manual session ticket override")
+				}
 				if ext.IsInitialized() {
-					if len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
-						return errors.New("utls: ECH does not support manual session ticket override")
-					}
 					if s.state != NoSession {
 						return errors.New("tls: checkSessionExts failed: conflicting pre-initialized session extensions in specification")
 					}
@@ -358,10 +362,17 @@ func (s *sessionController) syncSessionExts() error {
 					if len(s.uconnRef.config.EncryptedClientHelloConfigList) > 0 {
 						return errors.New("utls: ECH does not support manual PSK override")
 					}
-					if s.state != NoSession {
-						return errors.New("tls: checkSessionExts failed: conflicting pre-initialized session extensions in specification")
+					// Keep FakePreSharedKeyExtension in NoSession state when it comes from
+					// a spec (e.g. Fingerprinter): without ClientSessionCache it must not
+					// populate Hello.PskIdentities (which breaks TLS 1.3 HRR), and callers
+					// must still be able to override it via SetPskExtension/SetSessionTicketExtension
+					// after ApplyPreset.
+					if _, isFake := ext.(*FakePreSharedKeyExtension); !isFake {
+						if s.state != NoSession {
+							return errors.New("tls: checkSessionExts failed: conflicting pre-initialized session extensions in specification")
+						}
+						s.state = PskExtInitialized
 					}
-					s.state = PskExtInitialized
 				}
 				s.pskExtension = ext
 			} else {

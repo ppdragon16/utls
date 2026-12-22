@@ -200,7 +200,7 @@ func (e *SNIExtension) Write(b []byte) (int, error) {
 }
 
 func (e *SNIExtension) writeToUConn(uc *UConn) error {
-	if uc.config.EncryptedClientHelloConfigList == nil { // with ech, e.ServerName is the outer public name and should not be copied
+	if len(uc.config.EncryptedClientHelloConfigList) == 0 { // with ech, e.ServerName is the outer public name and should not be copied
 		uc.config.ServerName = e.ServerName
 	}
 	hostName := hostnameInSNI(e.ServerName)
@@ -1686,18 +1686,13 @@ func (e *RenegotiationInfoExtension) Write(b []byte) (int, error) {
 }
 
 func (e *RenegotiationInfoExtension) writeToUConn(uc *UConn) error {
-	uc.config.Renegotiation = e.Renegotiation
-	switch e.Renegotiation {
-	case RenegotiateOnceAsClient:
-		fallthrough
-	case RenegotiateFreelyAsClient:
-		uc.HandshakeState.Hello.SecureRenegotiationSupported = true
-		// TODO: don't do backward propagation here
-		if uc.handshakes > 0 {
-			e.RenegotiatedConnection = uc.clientFinished[:]
-		}
-	case RenegotiateNever:
-	default:
+	// Do not mutate uc.config.Renegotiation: advertising RFC 5746
+	// renegotiation_info in ClientHello is distinct from whether the caller
+	// allows server-initiated renegotiation (mutating Config also breaks
+	// ExportKeyingMaterial and races on shared *Config).
+	uc.HandshakeState.Hello.SecureRenegotiationSupported = true
+	if uc.handshakes > 0 {
+		e.RenegotiatedConnection = uc.clientFinished[:]
 	}
 	return nil
 }

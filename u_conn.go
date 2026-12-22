@@ -198,6 +198,14 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 }
 
 func (uconn *UConn) uLoadSession() error {
+	if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
+		if hasManualSessionTicket(uconn.sessionController.sessionTicketExt) {
+			return errors.New("utls: ECH does not support manual session ticket override")
+		}
+		if psk := uconn.sessionController.pskExtension; psk != nil && psk.IsInitialized() {
+			return errors.New("utls: ECH does not support manual PSK override")
+		}
+	}
 	switch uconn.sessionController.shouldLoadSession() {
 	case shouldReturn:
 	case shouldSetTicket:
@@ -214,6 +222,9 @@ func (uconn *UConn) uLoadSession() error {
 		if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
 			return nil
 		}
+		if psk, isFake := uconn.sessionController.pskExtension.(*FakePreSharedKeyExtension); isFake && psk.IsInitialized() {
+			return nil
+		}
 		hello := uconn.HandshakeState.Hello.copyToPrivate(&uconn.privateHelloVal, uconn.privateKeySharesVal[:])
 		uconn.sessionController.utlsAboutToLoadSession()
 		session, earlySecret, binderKey, err := uconn.loadSession(hello)
@@ -224,7 +235,7 @@ func (uconn *UConn) uLoadSession() error {
 			// We use the session ticket extension for tls 1.2 session resumption
 			uconn.sessionController.initSessionTicketExt(session, hello.sessionTicket)
 			uconn.sessionController.setSessionTicketToUConn()
-		} else {
+		} else if _, isFake := uconn.sessionController.pskExtension.(*FakePreSharedKeyExtension); !isFake {
 			uconn.sessionController.initPskExt(session, earlySecret, binderKey, hello.pskIdentities)
 		}
 	}
@@ -1102,9 +1113,17 @@ func (uconn *UConn) setTLSVers(minTLSVers, maxTLSVers uint16, specExtensions []T
 	if setHelloVersions {
 		uconn.HandshakeState.Hello.SupportedVersions = makeSupportedVersions(minTLSVers, maxTLSVers)
 	}
-	if uconn.config.EncryptedClientHelloConfigList == nil {
-		uconn.config.MinVersion = minTLSVers
-		uconn.config.MaxVersion = maxTLSVers
+	if len(uconn.config.EncryptedClientHelloConfigList) == 0 {
+		effectiveMin := minTLSVers
+		if uconn.quic != nil && effectiveMin < VersionTLS13 {
+			effectiveMin = VersionTLS13
+		}
+		if uconn.config.MinVersion == 0 || uconn.config.MinVersion < effectiveMin {
+			uconn.config.MinVersion = effectiveMin
+		}
+		if uconn.config.MaxVersion == 0 || uconn.config.MaxVersion > maxTLSVers {
+			uconn.config.MaxVersion = maxTLSVers
+		}
 	}
 
 	return nil

@@ -1074,6 +1074,7 @@ func (c *Config) ticketKeys(configForClient *Config) []ticketKey {
 	if configForClient != nil {
 		configForClient.mutex.RLock()
 		if configForClient.SessionTicketsDisabled {
+			configForClient.mutex.RUnlock()
 			return nil
 		}
 		configForClient.initLegacySessionTicketKeyRLocked()
@@ -1207,7 +1208,7 @@ func (c *Config) isVersionSupported(isClient bool, v uint16) bool {
 			return false
 		}
 	}
-	if isClient && c != nil && c.EncryptedClientHelloConfigList != nil && v < VersionTLS13 {
+	if isClient && c != nil && len(c.EncryptedClientHelloConfigList) > 0 && v < VersionTLS13 {
 		return false
 	}
 	if c != nil && c.MinVersion != 0 && v < c.MinVersion {

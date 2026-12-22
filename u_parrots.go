@@ -2907,7 +2907,7 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 			if ext.ServerName == "" {
 				ext.ServerName = uconn.config.ServerName
 			}
-			if uconn.config.EncryptedClientHelloConfigList != nil {
+			if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
 				ext.ServerName = string(ech.config.PublicName)
 			}
 		case *UtlsGREASEExtension:

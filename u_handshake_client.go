@@ -76,20 +76,38 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 		return nil, fmt.Errorf("unadvertised algorithm (%d)", m.algorithm)
 	}
 
+	// Enforce the uncompressed length limit BEFORE acquiring any decompressor
+	// so malicious inputs cannot trigger large allocations or poison pools.
+	if m.uncompressedLength > maxHandshakeCertificateMsg {
+		c.sendAlert(alertBadCertificate)
+		return nil, fmt.Errorf("uncompressed certificate length (%d) exceeds maximum (%d)", m.uncompressedLength, maxHandshakeCertificateMsg)
+	}
+
+	rawMsg := make([]byte, m.uncompressedLength+4) // +4 for message type and uint24 length field
+	rawMsg[0] = typeCertificate
+	rawMsg[1] = uint8(m.uncompressedLength >> 16)
+	rawMsg[2] = uint8(m.uncompressedLength >> 8)
+	rawMsg[3] = uint8(m.uncompressedLength)
+
 	switch CertCompressionAlgo(m.algorithm) {
 	case CertCompressionBrotli:
 		br := brotliCertReaderPool.Get().(*brotli.Reader)
 		if err := br.Reset(&compressed); err != nil {
-			_ = br.Reset(nil)
-			brotliCertReaderPool.Put(br)
 			c.sendAlert(alertBadCertificate)
 			return nil, fmt.Errorf("failed to reset brotli reader: %w", err)
 		}
+		var brOK bool
 		defer func() {
-			_ = br.Reset(nil)
-			brotliCertReaderPool.Put(br)
+			if brOK && br.Reset(nil) == nil {
+				brotliCertReaderPool.Put(br)
+			}
 		}()
 		decompressed = br
+
+		if err := readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
+			return nil, err
+		}
+		brOK = true
 
 	case CertCompressionZlib:
 		var rc io.ReadCloser
@@ -107,65 +125,78 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 				return nil, fmt.Errorf("failed to open zlib reader: %w", err)
 			}
 		}
+		var rcOK bool
 		defer func() {
-			_ = rc.Close()
-			zlibCertReaderPool.Put(rc)
+			closeErr := rc.Close()
+			if rcOK && closeErr == nil {
+				zlibCertReaderPool.Put(rc)
+			}
 		}()
 		decompressed = rc
+
+		if err := readExactDecompressed(c, decompressed, rawMsg[4:], m.uncompressedLength); err != nil {
+			return nil, err
+		}
+		rcOK = true
 
 	case CertCompressionZstd:
 		var dec *zstd.Decoder
 		if v := zstdCertDecoderPool.Get(); v != nil {
 			dec = v.(*zstd.Decoder)
-			if err := dec.Reset(&compressed); err != nil {
-				dec.Close()
-				c.sendAlert(alertBadCertificate)
-				return nil, fmt.Errorf("failed to open zstd reader: %w", err)
-			}
 		} else {
 			var err error
-			dec, err = zstd.NewReader(&compressed, zstd.WithDecoderConcurrency(1))
+			dec, err = zstd.NewReader(
+				nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxWindow(8<<20),
+				zstd.WithDecoderMaxMemory(maxHandshakeCertificateMsg),
+			)
 			if err != nil {
 				c.sendAlert(alertBadCertificate)
 				return nil, fmt.Errorf("failed to open zstd reader: %w", err)
 			}
 		}
-		defer func() {
-			if err := dec.Reset(nil); err == nil {
-				zstdCertDecoderPool.Put(dec)
-			} else {
-				dec.Close()
-			}
-		}()
-		decompressed = dec
+		// DecodeAll does not allocate the streaming history ringbuffer and
+		// enforces WithDecoderMaxMemory/WithDecoderMaxWindow strictly.
+		out, err := dec.DecodeAll(m.compressedCertificateMessage, rawMsg[4:4])
+		if err != nil {
+			dec.Close()
+			c.sendAlert(alertBadCertificate)
+			return nil, err
+		}
+		zstdCertDecoderPool.Put(dec)
+		if uint32(len(out)) != m.uncompressedLength {
+			c.sendAlert(alertBadCertificate)
+			return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", len(out), m.uncompressedLength)
+		}
+		if len(out) > 0 && &out[0] != &rawMsg[4] {
+			copy(rawMsg[4:], out)
+		}
 
 	default:
 		c.sendAlert(alertBadCertificate)
 		return nil, fmt.Errorf("unsupported algorithm (%d)", m.algorithm)
 	}
 
-	if m.uncompressedLength > maxHandshakeCertificateMsg {
-		c.sendAlert(alertBadCertificate)
-		return nil, fmt.Errorf("uncompressed certificate length (%d) exceeds maximum (%d)", m.uncompressedLength, maxHandshakeCertificateMsg)
+	certMsg := new(certificateMsgTLS13)
+	if !certMsg.unmarshal(rawMsg) {
+		return nil, c.sendAlert(alertUnexpectedMessage)
 	}
+	return certMsg, nil
+}
 
-	rawMsg := make([]byte, m.uncompressedLength+4) // +4 for message type and uint24 length field
-	rawMsg[0] = typeCertificate
-	rawMsg[1] = uint8(m.uncompressedLength >> 16)
-	rawMsg[2] = uint8(m.uncompressedLength >> 8)
-	rawMsg[3] = uint8(m.uncompressedLength)
-
-	n, err := io.ReadFull(decompressed, rawMsg[4:])
+func readExactDecompressed(c *Conn, decompressed io.Reader, dst []byte, expected uint32) error {
+	n, err := io.ReadFull(decompressed, dst)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			// If, after decompression, the specified length does not match the actual length, the party
 			// receiving the invalid message MUST abort the connection with the "bad_certificate" alert.
 			// https://datatracker.ietf.org/doc/html/rfc8879#section-4
 			c.sendAlert(alertBadCertificate)
-			return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", n, m.uncompressedLength)
+			return fmt.Errorf("decompressed len (%d) does not match specified len (%d)", n, expected)
 		}
 		c.sendAlert(alertBadCertificate)
-		return nil, err
+		return err
 	}
 	// Verify the decompressed stream ends right at uncompressedLength (RFC 8879 §4)
 	// and drive trailing checksum verification (e.g., zlib Adler-32).
@@ -173,15 +204,11 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 	if extraN, extraErr := decompressed.Read(extra[:]); extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
 		c.sendAlert(alertBadCertificate)
 		if extraN > 0 {
-			return nil, fmt.Errorf("decompressed len exceeds specified len (%d)", m.uncompressedLength)
+			return fmt.Errorf("decompressed len exceeds specified len (%d)", expected)
 		}
-		return nil, extraErr
+		return extraErr
 	}
-	certMsg := new(certificateMsgTLS13)
-	if !certMsg.unmarshal(rawMsg) {
-		return nil, c.sendAlert(alertUnexpectedMessage)
-	}
-	return certMsg, nil
+	return nil
 }
 
 // to be called in (*clientHandshakeStateTLS13).handshake(),
@@ -373,7 +400,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 	}
 
 	var ech *echClientContext
-	if c.config.EncryptedClientHelloConfigList != nil {
+	if len(c.config.EncryptedClientHelloConfigList) > 0 {
 		var err error
 		ech, err = c.makeECHClientContext()
 		if err != nil {

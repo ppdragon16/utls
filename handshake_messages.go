@@ -227,10 +227,17 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			// contiguous. If any additional extensions are to be compressed they must
 			// be added to the following block, so that they can be properly
 			// decompressed on the other side.
+			// When outerExts is provided (uTLS custom/preset outer ClientHello), only
+			// defer an extension to ech_outer_extensions if it actually exists in
+			// outerExts; otherwise marshal it inline in ClientHelloInner so extensions
+			// missing from the outer spec (e.g. ALPN, status_request) are not dropped.
+			canCompressOuter := func(extID uint16) bool {
+				return echInner && (outerExts == nil || slices.Contains(outerExts, extID))
+			}
 			var echOuterExts []uint16
 			if m.ocspStapling {
 				// RFC 4366, Section 3.6
-				if echInner {
+				if canCompressOuter(extensionStatusRequest) {
 					echOuterExts = append(echOuterExts, extensionStatusRequest)
 				} else {
 					exts.AddUint16(extensionStatusRequest)
@@ -243,7 +250,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.supportedCurves) > 0 {
 				// RFC 4492, sections 5.1.1 and RFC 8446, Section 4.2.7
-				if echInner {
+				if canCompressOuter(extensionSupportedCurves) {
 					echOuterExts = append(echOuterExts, extensionSupportedCurves)
 				} else {
 					exts.AddUint16(extensionSupportedCurves)
@@ -258,7 +265,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.supportedSignatureAlgorithms) > 0 {
 				// RFC 5246, Section 7.4.1.4.1
-				if echInner {
+				if canCompressOuter(extensionSignatureAlgorithms) {
 					echOuterExts = append(echOuterExts, extensionSignatureAlgorithms)
 				} else {
 					exts.AddUint16(extensionSignatureAlgorithms)
@@ -273,7 +280,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.supportedSignatureAlgorithmsCert) > 0 {
 				// RFC 8446, Section 4.2.3
-				if echInner {
+				if canCompressOuter(extensionSignatureAlgorithmsCert) {
 					echOuterExts = append(echOuterExts, extensionSignatureAlgorithmsCert)
 				} else {
 					exts.AddUint16(extensionSignatureAlgorithmsCert)
@@ -288,7 +295,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.alpnProtocols) > 0 {
 				// RFC 7301, Section 3.1
-				if echInner {
+				if canCompressOuter(extensionALPN) {
 					echOuterExts = append(echOuterExts, extensionALPN)
 				} else {
 					exts.AddUint16(extensionALPN)
@@ -320,7 +327,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.cookie) > 0 {
 				// RFC 8446, Section 4.2.2
-				if echInner {
+				if canCompressOuter(extensionCookie) {
 					echOuterExts = append(echOuterExts, extensionCookie)
 				} else {
 					exts.AddUint16(extensionCookie)
@@ -333,7 +340,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.keyShares) > 0 {
 				// RFC 8446, Section 4.2.8
-				if echInner {
+				if canCompressOuter(extensionKeyShare) {
 					echOuterExts = append(echOuterExts, extensionKeyShare)
 				} else {
 					exts.AddUint16(extensionKeyShare)
@@ -351,7 +358,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 			}
 			if len(m.pskModes) > 0 {
 				// RFC 8446, Section 4.2.9
-				if echInner {
+				if canCompressOuter(extensionPSKModes) {
 					echOuterExts = append(echOuterExts, extensionPSKModes)
 				} else {
 					exts.AddUint16(extensionPSKModes)
