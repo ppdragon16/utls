@@ -468,6 +468,9 @@ func (m *clientHelloMsg) marshalWithoutBinders() ([]byte, error) {
 			return nil, err
 		}
 	}
+	if len(fullMessage) < bindersLen {
+		return nil, errors.New("tls: internal error: ClientHello shorter than PSK binders")
+	}
 	return fullMessage[:len(fullMessage)-bindersLen], nil
 }
 

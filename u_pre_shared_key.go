@@ -197,6 +197,29 @@ func readPskIntoBytes(b []byte, identities []PskIdentity, binders [][]byte) (int
 	if extLen == 0 {
 		return 0, io.EOF
 	}
+	if extLen-4 > 0xffff {
+		return 0, errors.New("utls: pre_shared_key extension length exceeds 65535")
+	}
+	identitiesLength := 0
+	for _, identity := range identities {
+		if len(identity.Label) > 0xffff {
+			return 0, errors.New("utls: pre_shared_key identity length exceeds 65535")
+		}
+		identitiesLength += 2 + len(identity.Label) + 4 // identity length + identity + obfuscated ticket age
+	}
+	if identitiesLength > 0xffff {
+		return 0, errors.New("utls: pre_shared_key identities length exceeds 65535")
+	}
+	bindersLength := 0
+	for _, binder := range binders {
+		if len(binder) > 0xff {
+			return 0, errors.New("utls: pre_shared_key binder length exceeds 255")
+		}
+		bindersLength += len(binder) + 1 // binder length + binder
+	}
+	if bindersLength > 0xffff {
+		return 0, errors.New("utls: pre_shared_key binders length exceeds 65535")
+	}
 	if len(b) < extLen {
 		return 0, io.ErrShortBuffer
 	}
@@ -207,10 +230,6 @@ func readPskIntoBytes(b []byte, identities []PskIdentity, binders [][]byte) (int
 	b[3] = byte(extLen - 4)
 
 	// identities length
-	identitiesLength := 0
-	for _, identity := range identities {
-		identitiesLength += 2 + len(identity.Label) + 4 // identity length + identity + obfuscated ticket age
-	}
 	b[4] = byte(identitiesLength >> 8)
 	b[5] = byte(identitiesLength)
 
@@ -230,11 +249,6 @@ func readPskIntoBytes(b []byte, identities []PskIdentity, binders [][]byte) (int
 	}
 
 	// binders length
-	bindersLength := 0
-	for _, binder := range binders {
-		// check if binder size is valid
-		bindersLength += len(binder) + 1 // binder length + binder
-	}
 	b[offset] = byte(bindersLength >> 8)
 	b[offset+1] = byte(bindersLength)
 	offset += 2

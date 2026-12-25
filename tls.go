@@ -299,11 +299,7 @@ func X509KeyPair(certPEMBlock, keyPEMBlock []byte) (Certificate, error) {
 	}
 
 	// [uTLS section begins]
-	// if x509keypairleaf.Value() != "0" {
-	// 	cert.Leaf = x509Cert
-	// } else {
-	// 	x509keypairleaf.IncNonDefault()
-	// }
+	cert.Leaf = x509Cert
 	// [uTLS section ends]
 
 	cert.PrivateKey, err = parsePrivateKey(keyDERBlock.Bytes)

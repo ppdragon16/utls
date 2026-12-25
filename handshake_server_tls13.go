@@ -623,6 +623,10 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) 
 		// Compute the acceptance message.
 		helloRetryRequest.encryptedClientHello = make([]byte, 8)
 		confTranscript := cloneHash(hs.transcript, hs.suite.hash)
+		if confTranscript == nil {
+			hs.c.sendAlert(alertInternalError)
+			return nil, errors.New("tls: internal error: failed to clone transcript hash")
+		}
 		defer PooledHashPut(confTranscript)
 		if err := transcriptMsg(helloRetryRequest, confTranscript); err != nil {
 			return nil, err
@@ -788,6 +792,10 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 	if hs.echContext != nil {
 		clear(hs.hello.random[32-8:])
 		echTranscript := cloneHash(hs.transcript, hs.suite.hash)
+		if echTranscript == nil {
+			c.sendAlert(alertInternalError)
+			return errors.New("tls: internal error: failed to clone transcript hash")
+		}
 		defer PooledHashPut(echTranscript)
 		echTranscript.Write(hs.clientHello.original)
 		if err := transcriptMsg(hs.hello, echTranscript); err != nil {

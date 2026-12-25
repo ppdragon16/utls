@@ -873,6 +873,7 @@ func (hs *serverHandshakeState) sendSessionTicket() error {
 		var err error
 		m.ticket, err = c.config.encryptSessionState(state, c.ticketKeys)
 		if err != nil {
+			c.sendAlert(alertInternalError)
 			return err
 		}
 	}

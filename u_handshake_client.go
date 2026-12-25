@@ -809,8 +809,13 @@ func (c *UConn) echTranscriptMsg(outer *clientHelloMsg, echCtx *echClientContext
 	}
 
 	reconBuf := getBuf(len(outer.original))
-	defer putBuf(reconBuf)
-	reconBytes, err := reconstructInnerClientHelloBytes(outer, encodedInner, reconBuf[:0])
+	var reconBytes []byte
+	defer func() {
+		clear(reconBytes)
+		clear(reconBuf[:cap(reconBuf)])
+		putBuf(reconBuf)
+	}()
+	reconBytes, err = reconstructInnerClientHelloBytes(outer, encodedInner, reconBuf[:0])
 	if err != nil {
 		return err
 	}

@@ -113,6 +113,10 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 
 	if hs.echContext != nil {
 		confTranscript := cloneHash(hs.echContext.innerTranscript, hs.suite.hash)
+		if confTranscript == nil {
+			c.sendAlert(alertInternalError)
+			return errors.New("tls: internal error: failed to clone transcript hash")
+		}
 		confTranscript.Write(hs.serverHello.original[:30])
 		confTranscript.Write(echConfirmZero8[:])
 		confTranscript.Write(hs.serverHello.original[38:])
@@ -348,6 +352,10 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			}
 
 			confTranscript := cloneHash(hs.echContext.innerTranscript, hs.suite.hash)
+			if confTranscript == nil {
+				hs.c.sendAlert(alertInternalError)
+				return errors.New("tls: internal error: failed to clone transcript hash")
+			}
 			orig := hs.serverHello.original
 			if start, end, ok := findServerHelloExtensionPayload(orig, extensionEncryptedClientHello); ok && end-start == 8 {
 				confTranscript.Write(orig[:start])

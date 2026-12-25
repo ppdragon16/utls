@@ -482,7 +482,10 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	}
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
-	c.echCtx = nil
+	if c.echCtx != nil {
+		clear(c.echCtx.encodedInner)
+		c.echCtx = nil
+	}
 
 	if c.handshakeErr == nil {
 		c.handshakes++
@@ -733,6 +736,7 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 	if err != nil {
 		return err
 	}
+	clear(ech.encodedInner)
 	ech.encodedInner = encodedInner
 
 	encryptedLen := len(encodedInner) + 16
@@ -1228,9 +1232,9 @@ func MakeConnWithCompleteHandshake(tcpConn net.Conn, version uint16, cipherSuite
 		var clientCipher, serverCipher interface{}
 		var clientHash, serverHash hash.Hash
 		if cs.cipher != nil {
-			clientCipher = cs.cipher(clientKey, clientIV, true /* for reading */)
+			clientCipher = cs.cipher(clientKey, clientIV, !isClient /* for reading */)
 			clientHash = cs.mac(clientMAC)
-			serverCipher = cs.cipher(serverKey, serverIV, false /* not for reading */)
+			serverCipher = cs.cipher(serverKey, serverIV, isClient /* for reading */)
 			serverHash = cs.mac(serverMAC)
 		} else {
 			clientCipher = cs.aead(clientKey, clientIV)
@@ -1523,7 +1527,7 @@ func (c *UConn) handleRenegotiation() error {
 			filteredExts = append(filteredExts, ext)
 		}
 		c.Extensions = filteredExts
-		if !renegExtFound && c.secureRenegotiation {
+		if c.secureRenegotiation {
 			// RFC 5746 §3.5: renegotiation ClientHello must carry renegotiation_info
 			// with client_verify_data and must not repeat TLS_EMPTY_RENEGOTIATION_INFO_SCSV.
 			filteredSuites := c.HandshakeState.Hello.CipherSuites[:0]
@@ -1533,18 +1537,20 @@ func (c *UConn) handleRenegotiation() error {
 				}
 			}
 			c.HandshakeState.Hello.CipherSuites = filteredSuites
-			renegExt := &RenegotiationInfoExtension{
-				Renegotiation:          c.config.Renegotiation,
-				RenegotiatedConnection: renegData,
-			}
-			insertAt := len(c.Extensions)
-			for i, ext := range c.Extensions {
-				if _, ok := ext.(*UtlsPaddingExtension); ok {
-					insertAt = i
-					break
+			if !renegExtFound {
+				renegExt := &RenegotiationInfoExtension{
+					Renegotiation:          c.config.Renegotiation,
+					RenegotiatedConnection: renegData,
 				}
+				insertAt := len(c.Extensions)
+				for i, ext := range c.Extensions {
+					if _, ok := ext.(*UtlsPaddingExtension); ok {
+						insertAt = i
+						break
+					}
+				}
+				c.Extensions = append(c.Extensions[:insertAt], append([]TLSExtension{renegExt}, c.Extensions[insertAt:]...)...)
 			}
-			c.Extensions = append(c.Extensions[:insertAt], append([]TLSExtension{renegExt}, c.Extensions[insertAt:]...)...)
 		}
 	}
 	if c.handshakeErr = c.BuildHandshakeState(); c.handshakeErr != nil {

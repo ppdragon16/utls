@@ -52,6 +52,7 @@ type GREASEEncryptedClientHelloExtension struct {
 	payload               []byte   // payload should be calculated ONCE and stored here, HRR will reuse this
 
 	initOnce sync.Once
+	initErr  error
 
 	// Per-instance default backing arrays for BoringGREASEECH() to avoid
 	// extra heap allocations without aliasing mutable package globals.
@@ -68,7 +69,6 @@ type GREASEECHExtension = GREASEEncryptedClientHelloExtension // alias
 //
 // Based on cloudflare/go's echGenerateGreaseExt()
 func (g *GREASEEncryptedClientHelloExtension) init() error {
-	var initErr error
 	g.initOnce.Do(func() {
 		const x25519EncapKeyLen = 32
 
@@ -118,7 +118,7 @@ func (g *GREASEEncryptedClientHelloExtension) init() error {
 				buf = make([]byte, totalRand)
 			}
 			if _, err := rand.Read(buf); err != nil {
-				initErr = fmt.Errorf("tls: generating grease ech random bytes: %w", err)
+				g.initErr = fmt.Errorf("tls: generating grease ech random bytes: %w", err)
 				return
 			}
 		}
@@ -158,6 +158,12 @@ func (g *GREASEEncryptedClientHelloExtension) init() error {
 
 		var payloadLen int
 		if needPayload {
+			switch g.cipherSuite.AeadId {
+			case dicttls.AEAD_AES_128_GCM, dicttls.AEAD_AES_256_GCM, dicttls.AEAD_CHACHA20_POLY1305:
+			default:
+				g.initErr = fmt.Errorf("tls: invalid GREASE ECH AEAD identifier: %#x", g.cipherSuite.AeadId)
+				return
+			}
 			var encodedLen uint16
 			if len(g.CandidatePayloadLens) == 1 {
 				encodedLen = g.CandidatePayloadLens[0]
@@ -181,7 +187,7 @@ func (g *GREASEEncryptedClientHelloExtension) init() error {
 		}
 	})
 
-	return initErr
+	return g.initErr
 }
 
 // writeToUConn implements TLSExtension.
@@ -194,13 +200,25 @@ func (g *GREASEEncryptedClientHelloExtension) writeToUConn(uconn *UConn) error {
 
 // Len implements TLSExtension.
 func (g *GREASEEncryptedClientHelloExtension) Len() int {
-	g.init()
+	_ = g.init()
 	return 2 + 2 + 1 /* ClientHello Type */ + 4 /* CipherSuite */ + 1 /* Config ID */ + 2 + len(g.EncapsulatedKey) + 2 + len(g.payload)
 }
 
 // Read implements TLSExtension.
 func (g *GREASEEncryptedClientHelloExtension) Read(b []byte) (int, error) {
-	extLen := g.Len()
+	if err := g.init(); err != nil {
+		return 0, err
+	}
+	if len(g.EncapsulatedKey) > 0xffff {
+		return 0, errors.New("tls: grease ech encapsulated key exceeds 65535 bytes")
+	}
+	if len(g.payload) > 0xffff {
+		return 0, errors.New("tls: grease ech payload exceeds 65535 bytes")
+	}
+	extLen := 2 + 2 + 1 + 4 + 1 + 2 + len(g.EncapsulatedKey) + 2 + len(g.payload)
+	if extLen-4 > 0xffff {
+		return 0, errors.New("tls: grease ech extension length exceeds 65535 bytes")
+	}
 	if len(b) < extLen {
 		return 0, io.ErrShortBuffer
 	}

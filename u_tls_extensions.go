@@ -141,6 +141,9 @@ func (e *SNIExtension) Read(b []byte) (int, error) {
 	if len(hostName) == 0 {
 		return 0, io.EOF
 	}
+	if len(hostName)+5 > 0xffff {
+		return 0, errors.New("utls: server_name extension length exceeds 65535")
+	}
 	sniExtensionLen := 4 + 2 + 1 + 2 + len(hostName)
 	if len(b) < sniExtensionLen {
 		return 0, io.ErrShortBuffer
@@ -271,6 +274,9 @@ func (e *SupportedCurvesExtension) Len() int {
 }
 
 func (e *SupportedCurvesExtension) Read(b []byte) (int, error) {
+	if 2+2*len(e.Curves) > 0xffff {
+		return 0, errors.New("utls: supported_groups extension length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -410,6 +416,9 @@ func (e *SignatureAlgorithmsExtension) Len() int {
 }
 
 func (e *SignatureAlgorithmsExtension) Read(b []byte) (int, error) {
+	if 2+2*len(e.SupportedSignatureAlgorithms) > 0xffff {
+		return 0, errors.New("utls: signature_algorithms extension length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -539,6 +548,9 @@ func (e *SignatureAlgorithmsCertExtension) Len() int {
 }
 
 func (e *SignatureAlgorithmsCertExtension) Read(b []byte) (int, error) {
+	if 2+2*len(e.SupportedSignatureAlgorithms) > 0xffff {
+		return 0, errors.New("utls: signature_algorithms_cert extension length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -623,7 +635,7 @@ func validateALPNProtocols(protos []string) error {
 			total += 1 + l
 		}
 	}
-	if total > 0xffff {
+	if total > 0xffff-2 {
 		return errors.New("tls: NextProtos values too large")
 	}
 	return nil
@@ -638,6 +650,9 @@ func (e *ALPNExtension) writeToUConn(uc *UConn) error {
 }
 
 func (e *ALPNExtension) Len() int {
+	if len(e.AlpnProtocols) == 0 {
+		return 0
+	}
 	bLen := 2 + 2 + 2
 	for _, s := range e.AlpnProtocols {
 		bLen += 1 + len(s)
@@ -646,6 +661,9 @@ func (e *ALPNExtension) Len() int {
 }
 
 func (e *ALPNExtension) Read(b []byte) (int, error) {
+	if len(e.AlpnProtocols) == 0 {
+		return 0, io.EOF
+	}
 	if err := validateALPNProtocols(e.AlpnProtocols); err != nil {
 		return 0, err
 	}
@@ -713,15 +731,16 @@ func (e *ALPNExtension) Write(b []byte) (int, error) {
 // applicationSettingsExtension represents the TLS ALPS extension.
 // At the time of this writing, this extension is currently a draft:
 // https://datatracker.ietf.org/doc/html/draft-vvv-tls-alps-01
-type applicationSettingsExtension struct {
-	codePoint uint16
-}
+type applicationSettingsExtension struct{}
 
 func (e *applicationSettingsExtension) writeToUConn(uc *UConn) error {
 	return nil
 }
 
 func (e *applicationSettingsExtension) Len(supportedProtocols []string) int {
+	if len(supportedProtocols) == 0 {
+		return 0
+	}
 	bLen := 2 + 2 + 2 // Type + Length + ALPS Extension length
 	for _, s := range supportedProtocols {
 		bLen += 1 + len(s) // Supported ALPN Length + actual length of protocol
@@ -729,17 +748,21 @@ func (e *applicationSettingsExtension) Len(supportedProtocols []string) int {
 	return bLen
 }
 
-func (e *applicationSettingsExtension) Read(b []byte, supportedProtocols []string) (int, error) {
+func (e *applicationSettingsExtension) read(b []byte, codePoint uint16, supportedProtocols []string) (int, error) {
+	if len(supportedProtocols) == 0 {
+		return 0, io.EOF
+	}
 	if err := validateALPNProtocols(supportedProtocols); err != nil {
 		return 0, err
 	}
-	if len(b) < e.Len(supportedProtocols) {
+	extLen := e.Len(supportedProtocols)
+	if len(b) < extLen {
 		return 0, io.ErrShortBuffer
 	}
 
 	// Read Type.
-	b[0] = byte(e.codePoint >> 8)   // hex: 44 dec: 68
-	b[1] = byte(e.codePoint & 0xff) // hex: 69 dec: 105
+	b[0] = byte(codePoint >> 8)   // hex: 44 dec: 68
+	b[1] = byte(codePoint & 0xff) // hex: 69 dec: 105
 
 	lengths := b[2:] // get the remaining buffer without Type
 	b = b[6:]        // set the buffer to the buffer without Type, Length and ALPS Extension Length (so only the Supported ALPN list remains)
@@ -759,7 +782,7 @@ func (e *applicationSettingsExtension) Read(b []byte, supportedProtocols []strin
 	lengths[0] = byte(stringsLength >> 8) // Length hex:00 dec: 0
 	lengths[1] = byte(stringsLength)      // Length hex: 05 dec: 5
 
-	return e.Len(supportedProtocols), io.EOF
+	return extLen, io.EOF
 }
 
 // Write implementation copied from ALPNExtension.Write
@@ -790,6 +813,9 @@ type ApplicationSettingsExtension struct {
 }
 
 func (e *ApplicationSettingsExtension) writeToUConn(uc *UConn) error {
+	if err := validateALPNProtocols(e.SupportedProtocols); err != nil {
+		return err
+	}
 	if len(e.SupportedProtocols) > 0 {
 		uc.utls.offeredALPSMask |= 1
 		uc.utls.offeredALPSOld = append(uc.utls.offeredALPSOld, e.SupportedProtocols...)
@@ -802,8 +828,7 @@ func (e *ApplicationSettingsExtension) Len() int {
 }
 
 func (e *ApplicationSettingsExtension) Read(b []byte) (int, error) {
-	e.applicationSettingsExtension.codePoint = utlsExtensionApplicationSettings
-	return e.applicationSettingsExtension.Read(b, e.SupportedProtocols)
+	return e.applicationSettingsExtension.read(b, utlsExtensionApplicationSettings, e.SupportedProtocols)
 }
 
 func (e *ApplicationSettingsExtension) UnmarshalJSON(b []byte) error {
@@ -837,6 +862,9 @@ type ApplicationSettingsExtensionNew struct {
 }
 
 func (e *ApplicationSettingsExtensionNew) writeToUConn(uc *UConn) error {
+	if err := validateALPNProtocols(e.SupportedProtocols); err != nil {
+		return err
+	}
 	if len(e.SupportedProtocols) > 0 {
 		uc.utls.offeredALPSMask |= 2
 		uc.utls.offeredALPSNew = append(uc.utls.offeredALPSNew, e.SupportedProtocols...)
@@ -849,8 +877,7 @@ func (e *ApplicationSettingsExtensionNew) Len() int {
 }
 
 func (e *ApplicationSettingsExtensionNew) Read(b []byte) (int, error) {
-	e.applicationSettingsExtension.codePoint = utlsExtensionApplicationSettingsNew
-	return e.applicationSettingsExtension.Read(b, e.SupportedProtocols)
+	return e.applicationSettingsExtension.read(b, utlsExtensionApplicationSettingsNew, e.SupportedProtocols)
 }
 
 func (e *ApplicationSettingsExtensionNew) UnmarshalJSON(b []byte) error {
@@ -925,6 +952,9 @@ func (e *GenericExtension) Len() int {
 }
 
 func (e *GenericExtension) Read(b []byte) (int, error) {
+	if len(e.Data) > 0xffff {
+		return 0, errors.New("utls: generic extension data length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -1290,13 +1320,21 @@ func (e *KeyShareExtension) keySharesLen() int {
 }
 
 func (e *KeyShareExtension) Read(b []byte) (int, error) {
-	if len(b) < e.Len() {
+	keySharesLen := e.keySharesLen()
+	if keySharesLen+2 > 0xffff {
+		return 0, errors.New("utls: key_share extension length exceeds 65535")
+	}
+	for _, ks := range e.KeyShares {
+		if len(ks.Data) > 0xffff {
+			return 0, errors.New("utls: key_share entry length exceeds 65535")
+		}
+	}
+	if len(b) < 4+2+keySharesLen {
 		return 0, io.ErrShortBuffer
 	}
 
 	b[0] = byte(extensionKeyShare >> 8)
 	b[1] = byte(extensionKeyShare)
-	keySharesLen := e.keySharesLen()
 	b[2] = byte((keySharesLen + 2) >> 8)
 	b[3] = byte(keySharesLen + 2)
 	b[4] = byte((keySharesLen) >> 8)
@@ -1312,7 +1350,7 @@ func (e *KeyShareExtension) Read(b []byte) (int, error) {
 		i += 4 + len(ks.Data)
 	}
 
-	return e.Len(), io.EOF
+	return 4 + 2 + keySharesLen, io.EOF
 }
 
 func (e *KeyShareExtension) Write(b []byte) (int, error) {
@@ -1389,30 +1427,29 @@ func (e *KeyShareExtension) UnmarshalJSON(b []byte) error {
 // parameters.
 type QUICTransportParametersExtension struct {
 	TransportParameters TransportParameters
-
-	marshalResult []byte // TransportParameters will be marshaled into this slice
 }
 
 func (e *QUICTransportParametersExtension) Len() int {
-	if e.marshalResult == nil {
-		e.marshalResult = e.TransportParameters.Marshal()
-	}
-	return 4 + len(e.marshalResult)
+	return 4 + len(e.TransportParameters.Marshal())
 }
 
 func (e *QUICTransportParametersExtension) Read(b []byte) (int, error) {
-	if len(b) < e.Len() {
+	marshaled := e.TransportParameters.Marshal()
+	if len(marshaled) > 0xffff {
+		return 0, errors.New("utls: quic_transport_parameters extension length exceeds 65535")
+	}
+	extLen := 4 + len(marshaled)
+	if len(b) < extLen {
 		return 0, io.ErrShortBuffer
 	}
 
 	b[0] = byte(extensionQUICTransportParameters >> 8)
 	b[1] = byte(extensionQUICTransportParameters)
-	// e.Len() is called before so that e.marshalResult is set
-	b[2] = byte((len(e.marshalResult)) >> 8)
-	b[3] = byte(len(e.marshalResult))
-	copy(b[4:], e.marshalResult)
+	b[2] = byte(len(marshaled) >> 8)
+	b[3] = byte(len(marshaled))
+	copy(b[4:], marshaled)
 
-	return e.Len(), io.EOF
+	return extLen, io.EOF
 }
 
 func (e *QUICTransportParametersExtension) writeToUConn(*UConn) error {
@@ -1602,6 +1639,9 @@ func (e *CookieExtension) Len() int {
 
 func (e *CookieExtension) Read(b []byte) (int, error) {
 	cookieLen := len(e.Cookie)
+	if 2+cookieLen > 0xffff {
+		return 0, errors.New("utls: cookie extension length exceeds 65535")
+	}
 
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
@@ -1933,6 +1973,9 @@ func (e *FakeDelegatedCredentialsExtension) Len() int {
 }
 
 func (e *FakeDelegatedCredentialsExtension) Read(b []byte) (int, error) {
+	if 2+2*len(e.SupportedSignatureAlgorithms) > 0xffff {
+		return 0, errors.New("utls: delegated_credentials extension length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
