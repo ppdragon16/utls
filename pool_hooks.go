@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"hash"
 	"io"
+	"reflect"
 	"sync"
 
 	"github.com/refraction-networking/utls/internal/hkdf"
@@ -122,18 +123,23 @@ func PooledHashNew(h crypto.Hash) hash.Hash {
 	}
 }
 
-// PooledHashPut resets h and returns it to the appropriate pool when its
-// Size() and BlockSize() match SHA-256 (32/64) or SHA-384 (48/128). Other
-// hashes are ignored so callers cannot poison the TLS 1.3 hash pools.
+var (
+	sha256HashType = reflect.TypeOf(sha256.New())
+	sha384HashType = reflect.TypeOf(sha512.New384())
+)
+
+// PooledHashPut resets h and returns it to the appropriate pool only when its
+// concrete type matches stdlib SHA-256 or SHA-384, preventing callers from
+// poisoning the TLS 1.3 hash pools with unrelated 32B/48B hashes.
 func PooledHashPut(h hash.Hash) {
 	if h == nil {
 		return
 	}
-	switch {
-	case h.Size() == 32 && h.BlockSize() == 64:
+	switch reflect.TypeOf(h) {
+	case sha256HashType:
 		h.Reset()
 		sha256HashPool.Put(h)
-	case h.Size() == 48 && h.BlockSize() == 128:
+	case sha384HashType:
 		h.Reset()
 		sha384HashPool.Put(h)
 	}

@@ -308,9 +308,12 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		// X25519MLKEM768, the shared secret is the concatenation of the ML-KEM
 		// shared secret and the X25519 shared secret. The shared secret is 64
 		// bytes (32 bytes for each part)."
-		combinedSecret := hs.sharedKeyBuf[:len(mlkemSharedSecret)+len(hs.sharedKey)]
+		ecdhShared := hs.sharedKey
+		combinedSecret := hs.sharedKeyBuf[:len(mlkemSharedSecret)+len(ecdhShared)]
 		copy(combinedSecret, mlkemSharedSecret)
-		copy(combinedSecret[len(mlkemSharedSecret):], hs.sharedKey)
+		copy(combinedSecret[len(mlkemSharedSecret):], ecdhShared)
+		clear(mlkemSharedSecret)
+		clear(ecdhShared)
 		hs.sharedKey = combinedSecret
 		// draft-kwiatkowski-tls-ecdhe-mlkem-02, Section 3.1.2: "When the
 		// X25519MLKEM768 group is negotiated, the server's key exchange value
@@ -464,6 +467,7 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 		transcript.Write(clientHelloBytes)
 		var binderBuf [64]byte
 		pskBinder := hkdf.TLS13FinishedHashInto(hs.suite.hash, binderBuf[:0], binderKey, transcript)
+		clear(binderKey)
 		PooledHashPut(transcript)
 		if !hmac.Equal(hs.clientHello.pskBinders[i], pskBinder) {
 			c.sendAlert(alertDecryptError)
@@ -695,6 +699,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) 
 			}
 
 			echInner, err := decodeInnerClientHello(clientHello, encodedInner)
+			clear(encodedInner)
 			if err != nil {
 				c.sendAlert(alertIllegalParameter)
 				return nil, errors.New("tls: client sent invalid encrypted client hello extension")
@@ -833,6 +838,8 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 		earlySecret = tls13.NewEarlySecret(hs.suite.hash, nil)
 	}
 	clientSecret, serverSecret, masterSecret := earlySecret.DeriveHandshakeSecrets(hs.sharedKey, hs.transcript)
+	clear(hs.sharedKey)
+	hs.sharedKey = nil
 	hs.masterSecret = masterSecret
 	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)

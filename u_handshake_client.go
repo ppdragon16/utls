@@ -588,7 +588,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	if session != nil && c.config.ClientSessionCache != nil {
+	if session != nil && c.effectiveClientSessionCache() != nil {
 		defer func() {
 			// If we got a handshake failure when resuming a session, throw away
 			// the session ticket. See RFC 5077, Section 3.2.
@@ -598,7 +598,9 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 			// delete tickets to recover from a corrupted PSK.
 			if err != nil {
 				if cacheKey := c.clientSessionCacheKey(); cacheKey != "" {
-					c.config.ClientSessionCache.Put(cacheKey, nil)
+					if cache := c.effectiveClientSessionCache(); cache != nil {
+						cache.Put(cacheKey, nil)
+					}
 				}
 			}
 		}()

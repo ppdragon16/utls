@@ -76,7 +76,7 @@ const (
 // IsGREASEID returns true if id is a valid GREASE ID for
 // transport parameters.
 func (GREASETransportParameter) IsGREASEID(id uint64) bool {
-	return id >= 27 && (id-27)%31 == 0
+	return id >= 27 && id <= quicvarint.Max && (id-27)%31 == 0
 }
 
 // GetGREASEID returns a random valid GREASE ID for transport parameters.

@@ -778,7 +778,10 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: invalid server key share")
 	}
+	ecdhSharedKey := sharedKey
+	defer clear(ecdhSharedKey)
 	var hybridShared [64]byte
+	defer clear(hybridShared[:])
 	if hs.serverHello.serverShare.group == X25519MLKEM768 {
 		ciphertext := hs.serverHello.serverShare.data[:mlkem.CiphertextSize768]
 		mlkemShared, err := mlkemKey.Decapsulate(ciphertext)
@@ -789,9 +792,15 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		if len(mlkemShared)+len(sharedKey) <= len(hybridShared) {
 			n := copy(hybridShared[:], mlkemShared)
 			n += copy(hybridShared[n:], sharedKey)
+			clear(mlkemShared)
 			sharedKey = hybridShared[:n]
 		} else {
-			sharedKey = append(mlkemShared, sharedKey...)
+			combined := make([]byte, len(mlkemShared)+len(sharedKey))
+			n := copy(combined, mlkemShared)
+			copy(combined[n:], sharedKey)
+			clear(mlkemShared)
+			defer clear(combined)
+			sharedKey = combined
 		}
 	}
 	// [uTLS] SECTION BEGIN
@@ -805,9 +814,15 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		if len(sharedKey)+len(kyberShared) <= len(hybridShared) {
 			n := copy(hybridShared[:], sharedKey)
 			n += copy(hybridShared[n:], kyberShared)
+			clear(kyberShared)
 			sharedKey = hybridShared[:n]
 		} else {
-			sharedKey = append(sharedKey, kyberShared...)
+			combined := make([]byte, len(sharedKey)+len(kyberShared))
+			n := copy(combined, sharedKey)
+			copy(combined[n:], kyberShared)
+			clear(kyberShared)
+			defer clear(combined)
+			sharedKey = combined
 		}
 	}
 	// [uTLS] SECTION END
@@ -820,6 +835,7 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 
 	clientSecret, serverSecret, masterSecret := earlySecret.DeriveHandshakeSecrets(sharedKey, hs.transcript)
 	clear(hybridShared[:])
+	clear(ecdhSharedKey)
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
 	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
 
@@ -1223,7 +1239,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 
 	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
 
-	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil {
+	if !c.config.SessionTicketsDisabled && c.effectiveClientSessionCache() != nil {
 		c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
 	}
 
@@ -1243,7 +1259,8 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
 		return errors.New("tls: received new session ticket from a client")
 	}
 
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
+	sessionCache := c.effectiveClientSessionCache()
+	if c.config.SessionTicketsDisabled || sessionCache == nil {
 		return nil
 	}
 
@@ -1281,7 +1298,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
 	}
 	cs := &ClientSessionState{session: session}
 	if cacheKey := c.clientSessionCacheKey(); cacheKey != "" {
-		c.config.ClientSessionCache.Put(cacheKey, cs)
+		sessionCache.Put(cacheKey, cs)
 	}
 
 	return nil

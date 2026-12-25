@@ -1,6 +1,9 @@
 package tls
 
-import "io"
+import (
+	"errors"
+	"io"
+)
 
 type ISessionTicketExtension interface {
 	TLSExtension
@@ -36,6 +39,9 @@ func (e *SessionTicketExtension) Len() int {
 }
 
 func (e *SessionTicketExtension) Read(b []byte) (int, error) {
+	if len(e.Ticket) > 0xffff {
+		return 0, errors.New("utls: session_ticket length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}

@@ -170,6 +170,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 				return nil, nil, nil, err
 			}
 			var seed [mlkem.SeedSize]byte
+			defer clear(seed[:])
 			if _, err := io.ReadFull(config.rand(), seed[:]); err != nil {
 				return nil, nil, nil, err
 			}
@@ -317,7 +318,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 			// delete tickets to recover from a corrupted PSK.
 			if err != nil {
 				if cacheKey := c.clientSessionCacheKey(); cacheKey != "" {
-					c.config.ClientSessionCache.Put(cacheKey, nil)
+					if cache := c.effectiveClientSessionCache(); cache != nil {
+						cache.Put(cacheKey, nil)
+					}
 				}
 			}
 		}()
@@ -429,7 +432,8 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		defer c.utls.sessionController.onLoadSessionReturn()
 	}
 	// [UTLS SECTION END]
-	if c.config.SessionTicketsDisabled || c.config.ClientSessionCache == nil {
+	sessionCache := c.effectiveClientSessionCache()
+	if c.config.SessionTicketsDisabled || sessionCache == nil {
 		return nil, nil, nil, nil
 	}
 
@@ -457,7 +461,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	if cacheKey == "" {
 		return nil, nil, nil, nil
 	}
-	cs, ok := c.config.ClientSessionCache.Get(cacheKey)
+	cs, ok := sessionCache.Get(cacheKey)
 	if !ok || cs == nil || cs.session == nil {
 		return nil, nil, nil, nil
 	}
@@ -485,7 +489,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		}
 		if c.config.time().After(session.peerCertificates[0].NotAfter) {
 			// Expired certificate, delete the entry.
-			c.config.ClientSessionCache.Put(cacheKey, nil)
+			sessionCache.Put(cacheKey, nil)
 			return nil, nil, nil, nil
 		}
 	}
@@ -523,7 +527,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 
 	// Check that the session ticket is not expired.
 	if c.config.time().After(time.Unix(int64(session.useBy), 0)) {
-		c.config.ClientSessionCache.Put(cacheKey, nil)
+		sessionCache.Put(cacheKey, nil)
 		return nil, nil, nil, nil
 	}
 
@@ -852,6 +856,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 		c.sendAlert(alertInternalError)
 		return err
 	}
+	defer clear(preMasterSecret)
 	if ckx != nil {
 		if _, err := hs.c.writeHandshakeRecord(ckx, &hs.finishedHash); err != nil {
 			return err
@@ -1125,8 +1130,8 @@ func (hs *clientHandshakeState) saveSessionTicket() error {
 
 	cs := &ClientSessionState{session: session}
 	// [UTLS BEGIN]
-	if c.config.ClientSessionCache != nil { // skip saving session if cache is nil
-		c.config.ClientSessionCache.Put(cacheKey, cs)
+	if cache := c.effectiveClientSessionCache(); cache != nil { // skip saving session if cache is nil
+		cache.Put(cacheKey, cs)
 	}
 	// [UTLS END]
 	return nil

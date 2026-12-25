@@ -342,6 +342,13 @@ func (ka *ecdheKeyAgreement) processServerKeyExchange(config *Config, clientHell
 	if err != nil {
 		return errServerKeyExchange
 	}
+	clearPreMaster := true
+	defer func() {
+		if clearPreMaster {
+			clear(ka.preMasterSecret)
+			ka.preMasterSecret = nil
+		}
+	}()
 
 	ourPublicKey := key.PublicKey().Bytes()
 	ka.ckx = new(clientKeyExchangeMsg)
@@ -386,6 +393,7 @@ func (ka *ecdheKeyAgreement) processServerKeyExchange(config *Config, clientHell
 	if err := verifyHandshakeSignature(sigType, cert.PublicKey, sigHash, signed, sig); err != nil {
 		return errors.New("tls: invalid signature by the server certificate: " + err.Error())
 	}
+	clearPreMaster = false
 	return nil
 }
 

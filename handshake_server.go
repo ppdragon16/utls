@@ -716,6 +716,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 		c.sendAlert(alertIllegalParameter)
 		return err
 	}
+	defer clear(preMasterSecret)
 	if hs.hello.extendedMasterSecret {
 		c.extMasterSecret = true
 		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,

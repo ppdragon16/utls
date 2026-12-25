@@ -1065,6 +1065,9 @@ func (e *UtlsGREASEExtension) Len() int {
 }
 
 func (e *UtlsGREASEExtension) Read(b []byte) (int, error) {
+	if len(e.Body) > 0xffff {
+		return 0, errors.New("utls: GREASE extension body length exceeds 65535")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -1237,16 +1240,15 @@ func (e *UtlsCompressCertExtension) Len() int {
 }
 
 func (e *UtlsCompressCertExtension) Read(b []byte) (int, error) {
+	extLen := 2 * len(e.Algorithms)
+	if extLen > 255 {
+		return 0, errors.New("too many certificate compression methods")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
 	b[0] = byte(utlsExtensionCompressCertificate >> 8)
 	b[1] = byte(utlsExtensionCompressCertificate & 0xff)
-
-	extLen := 2 * len(e.Algorithms)
-	if extLen > 255 {
-		return 0, errors.New("too many certificate compression methods")
-	}
 
 	// Extension data length.
 	b[2] = byte((extLen + 1) >> 8)
@@ -1467,12 +1469,11 @@ func (e *PSKKeyExchangeModesExtension) Len() int {
 }
 
 func (e *PSKKeyExchangeModesExtension) Read(b []byte) (int, error) {
-	if len(b) < e.Len() {
-		return 0, io.ErrShortBuffer
-	}
-
 	if len(e.Modes) > 255 {
 		return 0, errors.New("too many PSK Key Exchange modes")
+	}
+	if len(b) < e.Len() {
+		return 0, io.ErrShortBuffer
 	}
 
 	b[0] = byte(extensionPSKModes >> 8)
@@ -1544,12 +1545,12 @@ func (e *SupportedVersionsExtension) Len() int {
 }
 
 func (e *SupportedVersionsExtension) Read(b []byte) (int, error) {
-	if len(b) < e.Len() {
-		return 0, io.ErrShortBuffer
-	}
 	extLen := 2 * len(e.Versions)
 	if extLen > 255 {
 		return 0, errors.New("too many supported versions")
+	}
+	if len(b) < e.Len() {
+		return 0, io.ErrShortBuffer
 	}
 
 	b[0] = byte(extensionSupportedVersions >> 8)

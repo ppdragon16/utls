@@ -223,7 +223,7 @@ func (uconn *UConn) uLoadSession() error {
 		}
 		uconn.sessionController.setPskToUConn()
 	case shouldLoad:
-		if cfg := uconn.config; cfg.SessionTicketsDisabled || cfg.ClientSessionCache == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
+		if cfg := uconn.config; cfg.SessionTicketsDisabled || uconn.effectiveClientSessionCache() == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {
 			return nil
 		}
 		if uconn.quic != nil {
@@ -292,7 +292,7 @@ func (uconn *UConn) SetSessionState(session *ClientSessionState) error {
 // SetSessionTicket sets the session ticket extension.
 // If extension is nil, this will be a no-op.
 func (uconn *UConn) SetSessionTicketExtension(sessionTicketExt ISessionTicketExtension) error {
-	if uconn.config.SessionTicketsDisabled || uconn.config.ClientSessionCache == nil {
+	if uconn.config.SessionTicketsDisabled || uconn.effectiveClientSessionCache() == nil {
 		return fmt.Errorf("tls: SetSessionTicketExtension failed: session is disabled")
 	}
 	if sessionTicketExt == nil {
@@ -303,7 +303,7 @@ func (uconn *UConn) SetSessionTicketExtension(sessionTicketExt ISessionTicketExt
 
 // SetPskExtension sets the psk extension for tls 1.3 resumption. This is a no-op if the psk is nil.
 func (uconn *UConn) SetPskExtension(pskExt PreSharedKeyExtension) error {
-	if uconn.config.SessionTicketsDisabled || uconn.config.ClientSessionCache == nil {
+	if uconn.config.SessionTicketsDisabled || uconn.effectiveClientSessionCache() == nil {
 		return fmt.Errorf("tls: SetPskExtension failed: session is disabled")
 	}
 	if pskExt == nil {
@@ -316,7 +316,8 @@ func (uconn *UConn) SetPskExtension(pskExt PreSharedKeyExtension) error {
 
 // If you want session tickets to be reused - use same cache on following connections
 func (uconn *UConn) SetSessionCache(cache ClientSessionCache) {
-	uconn.config.ClientSessionCache = cache
+	uconn.utls.clientSessionCache = cache
+	uconn.utls.clientSessionCacheSet = true
 	uconn.HandshakeState.Hello.TicketSupported = true
 }
 
@@ -1369,10 +1370,22 @@ type utlsConnExtraFields struct {
 
 	// Per-connection overrides derived from uTLS presets/extensions so shared
 	// *Config instances are never mutated in place.
-	minVersion    uint16
-	maxVersion    uint16
-	serverName    string
-	serverNameSet bool
+	minVersion            uint16
+	maxVersion            uint16
+	serverName            string
+	serverNameSet         bool
+	clientSessionCache    ClientSessionCache
+	clientSessionCacheSet bool
+}
+
+func (c *Conn) effectiveClientSessionCache() ClientSessionCache {
+	if c.utls.clientSessionCacheSet {
+		return c.utls.clientSessionCache
+	}
+	if c.config == nil {
+		return nil
+	}
+	return c.config.ClientSessionCache
 }
 
 func (c *Conn) effectiveServerName() string {
@@ -1549,6 +1562,7 @@ func (c *UConn) handleRenegotiation() error {
 			c.handshakeErr = errors.New("tls: short read from Rand: " + err.Error())
 			return c.handshakeErr
 		}
+		c.HandshakeState.Hello.SessionId = nil
 		c.HandshakeState.Hello.SessionTicket = nil
 		c.HandshakeState.Hello.PskIdentities = nil
 		c.HandshakeState.Hello.PskBinders = nil

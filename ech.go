@@ -659,6 +659,7 @@ func (c *Conn) processECHClientHello(outer *clientHelloMsg) (*clientHelloMsg, *e
 		// doing anything revolutionary.
 
 		echInner, err := decodeInnerClientHello(outer, encodedInner)
+		clear(encodedInner)
 		if err != nil {
 			c.sendAlert(alertIllegalParameter)
 			return nil, nil, errInvalidECHExt

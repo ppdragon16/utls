@@ -144,6 +144,7 @@ func (m *utlsClientEncryptedExtensionsMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
+	seenALPS := false
 	for !extensions.Empty() {
 		var extension uint16
 		var extData cryptobyte.String
@@ -156,6 +157,10 @@ func (m *utlsClientEncryptedExtensionsMsg) unmarshal(data []byte) bool {
 		case utlsExtensionApplicationSettings:
 			fallthrough
 		case utlsExtensionApplicationSettingsNew:
+			if seenALPS {
+				return false
+			}
+			seenALPS = true
 			m.applicationSettingsCodepoint = extension
 			m.applicationSettings = []byte(extData)
 		default:
