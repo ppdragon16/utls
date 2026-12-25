@@ -805,6 +805,7 @@ type serverHelloMsg struct {
 	original                     []byte
 	vers                         uint16
 	random                       []byte
+	randomBuf                    [32]byte
 	sessionId                    []byte
 	cipherSuite                  uint16
 	compressionMethod            uint8

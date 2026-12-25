@@ -1223,18 +1223,31 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 	return n, nil
 }
 
-// writeFinishedRecord writes a TLS Finished handshake message directly from a
-// stack buffer without heap-allocating a finishedMsg struct.
+var (
+	ccsPayloadBytes      = [1]byte{1}
+	endOfEarlyDataBytes  = [4]byte{typeEndOfEarlyData}
+	serverHelloDoneBytes = [4]byte{typeServerHelloDone}
+	keyUpdateBytes       = [2][5]byte{
+		{typeKeyUpdate, 0, 0, 1, 0},
+		{typeKeyUpdate, 0, 0, 1, 1},
+	}
+)
+
+// writeFinishedRecord writes a TLS Finished handshake message using a pooled
+// 64-byte buffer without heap-allocating a finishedMsg struct or stack escape.
 func (c *Conn) writeFinishedRecord(verifyData []byte, transcript transcriptHash) (int, error) {
 	c.out.Lock()
 	defer c.out.Unlock()
 
 	if len(verifyData) <= 60 {
-		var stackBuf [64]byte
-		stackBuf[0] = typeFinished
-		stackBuf[3] = byte(len(verifyData))
-		copy(stackBuf[4:], verifyData)
-		data := stackBuf[:4+len(verifyData)]
+		buf := digest64Pool.Get().(*[64]byte)
+		defer digest64Pool.Put(buf)
+		buf[0] = typeFinished
+		buf[1] = 0
+		buf[2] = 0
+		buf[3] = byte(len(verifyData))
+		copy(buf[4:], verifyData)
+		data := buf[:4+len(verifyData)]
 		if transcript != nil {
 			transcript.Write(data)
 		}
@@ -1271,32 +1284,37 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 		}
 	case *finishedMsg:
 		if len(m.verifyData) <= 60 {
-			var stackBuf [64]byte
-			stackBuf[0] = typeFinished
-			stackBuf[3] = byte(len(m.verifyData))
-			copy(stackBuf[4:], m.verifyData)
-			data := stackBuf[:4+len(m.verifyData)]
+			buf := digest64Pool.Get().(*[64]byte)
+			defer digest64Pool.Put(buf)
+			buf[0] = typeFinished
+			buf[1] = 0
+			buf[2] = 0
+			buf[3] = byte(len(m.verifyData))
+			copy(buf[4:], m.verifyData)
+			data := buf[:4+len(m.verifyData)]
 			if transcript != nil {
 				transcript.Write(data)
 			}
 			return c.writeRecordLocked(recordTypeHandshake, data)
 		}
 	case *keyUpdateMsg:
-		var stackBuf [5]byte
-		stackBuf[0] = typeKeyUpdate
-		stackBuf[3] = 1
+		idx := 0
 		if m.updateRequested {
-			stackBuf[4] = 1
+			idx = 1
 		}
-		data := stackBuf[:]
+		data := keyUpdateBytes[idx][:]
 		if transcript != nil {
 			transcript.Write(data)
 		}
 		return c.writeRecordLocked(recordTypeHandshake, data)
 	case *endOfEarlyDataMsg:
-		var stackBuf [4]byte
-		stackBuf[0] = typeEndOfEarlyData
-		data := stackBuf[:]
+		data := endOfEarlyDataBytes[:]
+		if transcript != nil {
+			transcript.Write(data)
+		}
+		return c.writeRecordLocked(recordTypeHandshake, data)
+	case *serverHelloDoneMsg:
+		data := serverHelloDoneBytes[:]
 		if transcript != nil {
 			transcript.Write(data)
 		}
@@ -1329,7 +1347,7 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 func (c *Conn) writeChangeCipherRecord() error {
 	c.out.Lock()
 	defer c.out.Unlock()
-	_, err := c.writeRecordLocked(recordTypeChangeCipherSpec, []byte{1})
+	_, err := c.writeRecordLocked(recordTypeChangeCipherSpec, ccsPayloadBytes[:])
 	return err
 }
 

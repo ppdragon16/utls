@@ -531,6 +531,16 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		return nil, nil, nil, nil
 	}
 
+	// [UTLS SECTION START]
+	// Browser presets without a PreSharedKeyExtension (and with
+	// skipResumptionOnNilExtension enabled) cannot carry a TLS 1.3 PSK; skip
+	// EarlySecret/binderKey derivation and pskIdentities/pskBinders allocations.
+	if sc := c.utls.sessionController; sc != nil && sc.pskExtension == nil &&
+		sc.uconnRef != nil && sc.uconnRef.skipResumptionOnNilExtension {
+		return nil, nil, nil, nil
+	}
+	// [UTLS SECTION END]
+
 	// In TLS 1.3 the KDF hash must match the resumed session. Ensure we
 	// offer at least one cipher suite with that hash.
 	cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
@@ -641,7 +651,12 @@ func (hs *clientHandshakeState) handshake() error {
 		return err
 	}
 
-	hs.finishedHash = newFinishedHash(c.vers, hs.suite)
+	if hs.uconn == nil {
+		hs.finishedHash = newPooledFinishedHash(c.vers, hs.suite)
+		defer hs.finishedHash.release()
+	} else {
+		hs.finishedHash = newFinishedHash(c.vers, hs.suite)
+	}
 
 	// No signatures of the handshake are needed in a resumption.
 	// Otherwise, in a full handshake, if we don't have any certificates
@@ -865,8 +880,10 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 
 	if hs.serverHello.extendedMasterSecret {
 		c.extMasterSecret = true
-		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
-			hs.finishedHash.Sum())
+		sumBuf := digest64Pool.Get().(*[64]byte)
+		sum := hs.finishedHash.appendSum(sumBuf[:0])
+		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret, sum)
+		digest64Pool.Put(sumBuf)
 	} else {
 		hs.masterSecret = masterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.hello.random, hs.serverHello.random)
@@ -931,8 +948,10 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 func (hs *clientHandshakeState) establishKeys() error {
 	c := hs.c
 
+	var keyBuf [192]byte
+	defer clear(keyBuf[:])
 	clientMAC, serverMAC, clientKey, serverKey, clientIV, serverIV :=
-		keysFromMasterSecret(c.vers, hs.suite, hs.masterSecret, hs.hello.random, hs.serverHello.random, hs.suite.macLen, hs.suite.keyLen, hs.suite.ivLen)
+		keysFromMasterSecretInto(keyBuf[:], c.vers, hs.suite, hs.masterSecret, hs.hello.random, hs.serverHello.random, hs.suite.macLen, hs.suite.keyLen, hs.suite.ivLen)
 	var clientCipher, serverCipher any
 	var clientHash, serverHash hash.Hash
 	if hs.suite.cipher != nil {

@@ -56,6 +56,7 @@ type serverHandshakeStateTLS13 struct {
 	earlySecret    *tls13.EarlySecret
 	sharedKey         []byte
 	sharedKeyBuf      [64]byte
+	serverShareBuf    [mlkem.CiphertextSize768 + x25519PublicKeySize]byte
 	masterSecret      *tls13.MasterSecret
 	trafficSecret  []byte // client_application_traffic_secret_0
 	transcript        hash.Hash
@@ -153,7 +154,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		return errors.New("tls: TLS 1.3 client supports illegal compression methods")
 	}
 
-	hs.hello.random = make([]byte, 32)
+	hs.hello.random = hs.hello.randomBuf[:]
 	if _, err := io.ReadFull(c.config.rand(), hs.hello.random); err != nil {
 		c.sendAlert(alertInternalError)
 		return err
@@ -320,7 +321,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		// is the concatenation of an ML-KEM ciphertext returned from
 		// encapsulation to the client's encapsulation key, and the server's
 		// ephemeral X25519 share."
-		shareData := make([]byte, len(ciphertext)+len(hs.hello.serverShare.data))
+		shareData := hs.serverShareBuf[:len(ciphertext)+len(hs.hello.serverShare.data)]
 		copy(shareData, ciphertext)
 		copy(shareData[len(ciphertext):], hs.hello.serverShare.data)
 		hs.hello.serverShare.data = shareData

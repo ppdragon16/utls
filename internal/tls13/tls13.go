@@ -279,7 +279,9 @@ func (s *EarlySecret) EarlyExporterMasterSecret(transcript fips140.Hash) *Export
 }
 
 func (s *ExporterMasterSecret) Exporter(label string, context []byte, length int) []byte {
-	secret := deriveSecret(s.hash, s.secret, label, nil)
+	var secretBuf [48]byte
+	defer clear(secretBuf[:])
+	secret := hkdf.ExpandTLS13LabelInto(s.hash, secretBuf[:s.hash.Size()], s.secret, label, emptyHash(s.hash))
 	return hkdf.ExpandTLS13Exporter(s.hash, secret, context, length)
 }
 

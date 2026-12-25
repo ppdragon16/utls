@@ -66,6 +66,7 @@ func (c *Conn) serverHandshake(ctx context.Context) error {
 
 func (hs *serverHandshakeState) handshake() error {
 	c := hs.c
+	defer hs.finishedHash.release()
 
 	if err := hs.processClientHello(); err != nil {
 		return err
@@ -225,7 +226,7 @@ func (hs *serverHandshakeState) processClientHello() error {
 		return errors.New("tls: client does not support uncompressed connections")
 	}
 
-	hs.hello.random = make([]byte, 32)
+	hs.hello.random = hs.hello.randomBuf[:]
 	serverRandom := hs.hello.random
 	// Downgrade protection canaries. See RFC 8446, Section 4.1.3.
 	maxVers := c.config.maxSupportedVersion(roleServer)
@@ -559,7 +560,7 @@ func (hs *serverHandshakeState) doResumeHandshake() error {
 	// secret and it's potentially encrypted with the same key, to help the
 	// client avoid cross-connection tracking from a network observer.
 	hs.hello.ticketSupported = true
-	hs.finishedHash = newFinishedHash(c.vers, hs.suite)
+	hs.finishedHash = newPooledFinishedHash(c.vers, hs.suite)
 	hs.finishedHash.discardHandshakeBuffer()
 	if err := transcriptMsg(hs.clientHello, &hs.finishedHash); err != nil {
 		return err
@@ -590,7 +591,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 	hs.hello.ticketSupported = hs.clientHello.ticketSupported && !c.config.SessionTicketsDisabled
 	hs.hello.cipherSuite = hs.suite.id
 
-	hs.finishedHash = newFinishedHash(hs.c.vers, hs.suite)
+	hs.finishedHash = newPooledFinishedHash(hs.c.vers, hs.suite)
 	if c.config.ClientAuth == NoClientCert {
 		// No need to keep a full record of the handshake if client
 		// certificates won't be used.
@@ -719,8 +720,10 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 	defer clear(preMasterSecret)
 	if hs.hello.extendedMasterSecret {
 		c.extMasterSecret = true
-		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
-			hs.finishedHash.Sum())
+		sumBuf := digest64Pool.Get().(*[64]byte)
+		sum := hs.finishedHash.appendSum(sumBuf[:0])
+		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret, sum)
+		digest64Pool.Put(sumBuf)
 	} else {
 		hs.masterSecret = masterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.clientHello.random, hs.hello.random)
@@ -788,8 +791,10 @@ func (hs *serverHandshakeState) doFullHandshake() error {
 func (hs *serverHandshakeState) establishKeys() error {
 	c := hs.c
 
+	var keyBuf [192]byte
+	defer clear(keyBuf[:])
 	clientMAC, serverMAC, clientKey, serverKey, clientIV, serverIV :=
-		keysFromMasterSecret(c.vers, hs.suite, hs.masterSecret, hs.clientHello.random, hs.hello.random, hs.suite.macLen, hs.suite.keyLen, hs.suite.ivLen)
+		keysFromMasterSecretInto(keyBuf[:], c.vers, hs.suite, hs.masterSecret, hs.clientHello.random, hs.hello.random, hs.suite.macLen, hs.suite.keyLen, hs.suite.ivLen)
 
 	var clientCipher, serverCipher any
 	var clientHash, serverHash hash.Hash

@@ -3,8 +3,6 @@ package tls
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"math"
-	"math/big"
 	"sync/atomic"
 
 	"github.com/refraction-networking/utls/internal/quicvarint"
@@ -33,17 +31,66 @@ const (
 	version_information_legacy uint64 = 0xff73db // draft-ietf-quic-version-negotiation-13 and early
 )
 
+type marshalingTransportParameter interface {
+	marshaledLen() int
+	appendMarshal(dst []byte) []byte
+}
+
+func varintParamLen(id, val uint64) int {
+	vLen := uint64(quicvarint.Len(val))
+	return int(quicvarint.Len(id)) + int(quicvarint.Len(vLen)) + int(vLen)
+}
+
+func appendVarintParam(dst []byte, id, val uint64) []byte {
+	vLen := uint64(quicvarint.Len(val))
+	dst = quicvarint.Append(dst, id)
+	dst = quicvarint.Append(dst, vLen)
+	return quicvarint.Append(dst, val)
+}
+
+func bytesParamLen(id uint64, val []byte) int {
+	return int(quicvarint.Len(id)) + int(quicvarint.Len(uint64(len(val)))) + len(val)
+}
+
+func appendBytesParam(dst []byte, id uint64, val []byte) []byte {
+	dst = quicvarint.Append(dst, id)
+	dst = quicvarint.Append(dst, uint64(len(val)))
+	return append(dst, val...)
+}
+
 type TransportParameters []TransportParameter
 
-func (tps TransportParameters) Marshal() []byte {
-	var b []byte
+func (tps TransportParameters) marshaledLen() int {
+	total := 0
 	for _, tp := range tps {
+		if mp, ok := tp.(marshalingTransportParameter); ok {
+			total += mp.marshaledLen()
+			continue
+		}
 		val := tp.Value()
-		b = quicvarint.Append(b, tp.ID())
-		b = quicvarint.Append(b, uint64(len(val)))
-		b = append(b, val...)
+		total += bytesParamLen(tp.ID(), val)
 	}
-	return b
+	return total
+}
+
+func (tps TransportParameters) appendMarshal(dst []byte) []byte {
+	for _, tp := range tps {
+		if mp, ok := tp.(marshalingTransportParameter); ok {
+			dst = mp.appendMarshal(dst)
+			continue
+		}
+		val := tp.Value()
+		dst = appendBytesParam(dst, tp.ID(), val)
+	}
+	return dst
+}
+
+func (tps TransportParameters) Marshal() []byte {
+	n := tps.marshaledLen()
+	if n == 0 {
+		return nil
+	}
+	return tps.appendMarshal(make([]byte, 0, n))
 }
 
 // TransportParameter represents a QUIC transport parameter.
@@ -81,14 +128,11 @@ func (GREASETransportParameter) IsGREASEID(id uint64) bool {
 
 // GetGREASEID returns a random valid GREASE ID for transport parameters.
 func (GREASETransportParameter) GetGREASEID() uint64 {
-	max := big.NewInt(GREASE_MAX_MULTIPLIER)
-
-	randMultiply, err := rand.Int(rand.Reader, max)
-	if err != nil {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
 		return 27
 	}
-
-	return 27 + randMultiply.Uint64()*31
+	return 27 + (binary.LittleEndian.Uint64(buf[:])%GREASE_MAX_MULTIPLIER)*31
 }
 
 func (g *GREASETransportParameter) ID() uint64 {
@@ -106,6 +150,20 @@ func (g *GREASETransportParameter) Value() []byte {
 	return g.ValueOverride
 }
 
+func (g *GREASETransportParameter) marshaledLen() int {
+	id := g.ID()
+	valLen := len(g.ValueOverride)
+	if valLen == 0 {
+		valLen = int(g.Length)
+	}
+	return int(quicvarint.Len(id)) + int(quicvarint.Len(uint64(valLen))) + valLen
+}
+
+func (g *GREASETransportParameter) appendMarshal(dst []byte) []byte {
+	val := g.Value()
+	return appendBytesParam(dst, g.ID(), val)
+}
+
 type MaxIdleTimeout uint64 // in milliseconds
 
 func (MaxIdleTimeout) ID() uint64 {
@@ -114,6 +172,14 @@ func (MaxIdleTimeout) ID() uint64 {
 
 func (m MaxIdleTimeout) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(m))
+}
+
+func (m MaxIdleTimeout) marshaledLen() int {
+	return varintParamLen(max_idle_timeout, uint64(m))
+}
+
+func (m MaxIdleTimeout) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, max_idle_timeout, uint64(m))
 }
 
 type MaxUDPPayloadSize uint64
@@ -126,6 +192,14 @@ func (m MaxUDPPayloadSize) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(m))
 }
 
+func (m MaxUDPPayloadSize) marshaledLen() int {
+	return varintParamLen(max_udp_payload_size, uint64(m))
+}
+
+func (m MaxUDPPayloadSize) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, max_udp_payload_size, uint64(m))
+}
+
 type InitialMaxData uint64
 
 func (InitialMaxData) ID() uint64 {
@@ -134,6 +208,14 @@ func (InitialMaxData) ID() uint64 {
 
 func (i InitialMaxData) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(i))
+}
+
+func (i InitialMaxData) marshaledLen() int {
+	return varintParamLen(initial_max_data, uint64(i))
+}
+
+func (i InitialMaxData) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, initial_max_data, uint64(i))
 }
 
 type InitialMaxStreamDataBidiLocal uint64
@@ -146,6 +228,14 @@ func (i InitialMaxStreamDataBidiLocal) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(i))
 }
 
+func (i InitialMaxStreamDataBidiLocal) marshaledLen() int {
+	return varintParamLen(initial_max_stream_data_bidi_local, uint64(i))
+}
+
+func (i InitialMaxStreamDataBidiLocal) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, initial_max_stream_data_bidi_local, uint64(i))
+}
+
 type InitialMaxStreamDataBidiRemote uint64
 
 func (InitialMaxStreamDataBidiRemote) ID() uint64 {
@@ -154,6 +244,14 @@ func (InitialMaxStreamDataBidiRemote) ID() uint64 {
 
 func (i InitialMaxStreamDataBidiRemote) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(i))
+}
+
+func (i InitialMaxStreamDataBidiRemote) marshaledLen() int {
+	return varintParamLen(initial_max_stream_data_bidi_remote, uint64(i))
+}
+
+func (i InitialMaxStreamDataBidiRemote) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, initial_max_stream_data_bidi_remote, uint64(i))
 }
 
 type InitialMaxStreamDataUni uint64
@@ -166,6 +264,14 @@ func (i InitialMaxStreamDataUni) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(i))
 }
 
+func (i InitialMaxStreamDataUni) marshaledLen() int {
+	return varintParamLen(initial_max_stream_data_uni, uint64(i))
+}
+
+func (i InitialMaxStreamDataUni) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, initial_max_stream_data_uni, uint64(i))
+}
+
 type InitialMaxStreamsBidi uint64
 
 func (InitialMaxStreamsBidi) ID() uint64 {
@@ -174,6 +280,14 @@ func (InitialMaxStreamsBidi) ID() uint64 {
 
 func (i InitialMaxStreamsBidi) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(i))
+}
+
+func (i InitialMaxStreamsBidi) marshaledLen() int {
+	return varintParamLen(initial_max_streams_bidi, uint64(i))
+}
+
+func (i InitialMaxStreamsBidi) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, initial_max_streams_bidi, uint64(i))
 }
 
 type InitialMaxStreamsUni uint64
@@ -186,6 +300,14 @@ func (i InitialMaxStreamsUni) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(i))
 }
 
+func (i InitialMaxStreamsUni) marshaledLen() int {
+	return varintParamLen(initial_max_streams_uni, uint64(i))
+}
+
+func (i InitialMaxStreamsUni) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, initial_max_streams_uni, uint64(i))
+}
+
 type MaxAckDelay uint64
 
 func (MaxAckDelay) ID() uint64 {
@@ -194,6 +316,14 @@ func (MaxAckDelay) ID() uint64 {
 
 func (m MaxAckDelay) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(m))
+}
+
+func (m MaxAckDelay) marshaledLen() int {
+	return varintParamLen(max_ack_delay, uint64(m))
+}
+
+func (m MaxAckDelay) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, max_ack_delay, uint64(m))
 }
 
 type DisableActiveMigration struct{}
@@ -207,6 +337,15 @@ func (*DisableActiveMigration) Value() []byte {
 	return []byte{}
 }
 
+func (*DisableActiveMigration) marshaledLen() int {
+	return int(quicvarint.Len(disable_active_migration)) + 1
+}
+
+func (*DisableActiveMigration) appendMarshal(dst []byte) []byte {
+	dst = quicvarint.Append(dst, disable_active_migration)
+	return append(dst, 0)
+}
+
 type ActiveConnectionIDLimit uint64
 
 func (ActiveConnectionIDLimit) ID() uint64 {
@@ -217,6 +356,14 @@ func (a ActiveConnectionIDLimit) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(a))
 }
 
+func (a ActiveConnectionIDLimit) marshaledLen() int {
+	return varintParamLen(active_connection_id_limit, uint64(a))
+}
+
+func (a ActiveConnectionIDLimit) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, active_connection_id_limit, uint64(a))
+}
+
 type InitialSourceConnectionID []byte // if empty, will be set to the Connection ID used for the Initial packet.
 
 func (InitialSourceConnectionID) ID() uint64 {
@@ -225,6 +372,14 @@ func (InitialSourceConnectionID) ID() uint64 {
 
 func (i InitialSourceConnectionID) Value() []byte {
 	return []byte(i)
+}
+
+func (i InitialSourceConnectionID) marshaledLen() int {
+	return bytesParamLen(initial_source_connection_id, i)
+}
+
+func (i InitialSourceConnectionID) appendMarshal(dst []byte) []byte {
+	return appendBytesParam(dst, initial_source_connection_id, i)
 }
 
 type VersionInformation struct {
@@ -269,30 +424,42 @@ func (v *VersionInformation) resolveGREASEVersion(slot int) uint32 {
 	return ((base + uint32(slot)*0x10101010) & 0xf0f0f0f0) | 0x0a0a0a0a
 }
 
-func (v *VersionInformation) Value() []byte {
-	var b []byte
-	b = binary.BigEndian.AppendUint32(b, v.ChoosenVersion)
+func (v *VersionInformation) appendValue(dst []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, v.ChoosenVersion)
 	greaseSlot := 0
 	for _, version := range v.AvailableVersions {
 		if version != VERSION_GREASE {
-			b = binary.BigEndian.AppendUint32(b, version)
+			dst = binary.BigEndian.AppendUint32(dst, version)
 		} else {
-			b = binary.BigEndian.AppendUint32(b, v.resolveGREASEVersion(greaseSlot))
+			dst = binary.BigEndian.AppendUint32(dst, v.resolveGREASEVersion(greaseSlot))
 			greaseSlot++
 		}
 	}
-	return b
+	return dst
+}
+
+func (v *VersionInformation) Value() []byte {
+	return v.appendValue(make([]byte, 0, 4*(1+len(v.AvailableVersions))))
+}
+
+func (v *VersionInformation) marshaledLen() int {
+	valLen := 4 * (1 + len(v.AvailableVersions))
+	return int(quicvarint.Len(v.ID())) + int(quicvarint.Len(uint64(valLen))) + valLen
+}
+
+func (v *VersionInformation) appendMarshal(dst []byte) []byte {
+	valLen := uint64(4 * (1 + len(v.AvailableVersions)))
+	dst = quicvarint.Append(dst, v.ID())
+	dst = quicvarint.Append(dst, valLen)
+	return v.appendValue(dst)
 }
 
 func (*VersionInformation) GetGREASEVersion() uint32 {
-	// get a random uint32
-	max := big.NewInt(math.MaxUint32)
-	randVal, err := rand.Int(rand.Reader, max)
-	if err != nil {
+	var buf [4]byte
+	if _, err := rand.Read(buf[:]); err != nil {
 		return VERSION_GREASE
 	}
-
-	return (uint32(randVal.Uint64()) & 0xf0f0f0f0) | 0x0a0a0a0a // all GREASE versions are in 0x?a?a?a?a
+	return (binary.LittleEndian.Uint32(buf[:]) & 0xf0f0f0f0) | 0x0a0a0a0a // all GREASE versions are in 0x?a?a?a?a
 }
 
 type PaddingTransportParameter []byte
@@ -305,6 +472,14 @@ func (p PaddingTransportParameter) Value() []byte {
 	return p
 }
 
+func (p PaddingTransportParameter) marshaledLen() int {
+	return bytesParamLen(padding, p)
+}
+
+func (p PaddingTransportParameter) appendMarshal(dst []byte) []byte {
+	return appendBytesParam(dst, padding, p)
+}
+
 type MaxDatagramFrameSize uint64
 
 func (MaxDatagramFrameSize) ID() uint64 {
@@ -313,6 +488,14 @@ func (MaxDatagramFrameSize) ID() uint64 {
 
 func (m MaxDatagramFrameSize) Value() []byte {
 	return quicvarint.Append([]byte{}, uint64(m))
+}
+
+func (m MaxDatagramFrameSize) marshaledLen() int {
+	return varintParamLen(max_datagram_frame_size, uint64(m))
+}
+
+func (m MaxDatagramFrameSize) appendMarshal(dst []byte) []byte {
+	return appendVarintParam(dst, max_datagram_frame_size, uint64(m))
 }
 
 type GREASEQUICBit struct{}
@@ -324,6 +507,15 @@ func (*GREASEQUICBit) ID() uint64 {
 // Its Value MUST ALWAYS be empty.
 func (*GREASEQUICBit) Value() []byte {
 	return []byte{}
+}
+
+func (*GREASEQUICBit) marshaledLen() int {
+	return int(quicvarint.Len(grease_quic_bit)) + 1
+}
+
+func (*GREASEQUICBit) appendMarshal(dst []byte) []byte {
+	dst = quicvarint.Append(dst, grease_quic_bit)
+	return append(dst, 0)
 }
 
 type FakeQUICTransportParameter struct {
@@ -340,4 +532,12 @@ func (f *FakeQUICTransportParameter) ID() uint64 {
 
 func (f *FakeQUICTransportParameter) Value() []byte {
 	return f.Val
+}
+
+func (f *FakeQUICTransportParameter) marshaledLen() int {
+	return bytesParamLen(f.ID(), f.Val)
+}
+
+func (f *FakeQUICTransportParameter) appendMarshal(dst []byte) []byte {
+	return appendBytesParam(dst, f.ID(), f.Val)
 }

@@ -2783,6 +2783,388 @@ func newChrome133PresetSpec() *ClientHelloSpec {
 	return &s.spec
 }
 
+// firefox120PresetSlab packs the entire HelloFirefox_120 / HelloFirefox_Auto
+// ClientHelloSpec, its extension structs, and all small nested slices into a
+// single heap allocation while maintaining full per-connection isolation.
+type firefox120PresetSlab struct {
+	spec               ClientHelloSpec
+	cipherSuites       [17]uint16
+	compressionMethods [1]uint8
+	extensions         [15]TLSExtension
+	sni                SNIExtension
+	ems                ExtendedMasterSecretExtension
+	reneg              RenegotiationInfoExtension
+	curvesExt          SupportedCurvesExtension
+	curves             [6]CurveID
+	pointsExt          SupportedPointsExtension
+	points             [1]uint8
+	ticket             SessionTicketExtension
+	alpnExt            ALPNExtension
+	alpn               [2]string
+	status             StatusRequestExtension
+	delegatedCredsExt  FakeDelegatedCredentialsExtension
+	delegatedCredsAlgs [4]SignatureScheme
+	ksExt              KeyShareExtension
+	ks                 [2]KeyShare
+	versExt            SupportedVersionsExtension
+	vers               [2]uint16
+	sigAlgExt          SignatureAlgorithmsExtension
+	sigAlgs            [11]SignatureScheme
+	pskExt             PSKKeyExchangeModesExtension
+	pskModes           [1]uint8
+	recordSizeLimitExt FakeRecordSizeLimitExtension
+	ech                GREASEEncryptedClientHelloExtension
+	echCipherSuites    [2]HPKESymmetricCipherSuite
+	echPayloadLens     [1]uint16
+}
+
+func newFirefox120PresetSpec() *ClientHelloSpec {
+	s := &firefox120PresetSlab{
+		cipherSuites: [17]uint16{
+			TLS_AES_128_GCM_SHA256,
+			TLS_CHACHA20_POLY1305_SHA256,
+			TLS_AES_256_GCM_SHA384,
+			TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+			TLS_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_RSA_WITH_AES_128_CBC_SHA,
+			TLS_RSA_WITH_AES_256_CBC_SHA,
+		},
+		compressionMethods: [1]uint8{0x0},
+		reneg:              RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
+		curves:             [6]CurveID{X25519, CurveP256, CurveP384, CurveP521, 256, 257},
+		points:             [1]uint8{0x0},
+		alpn:               [2]string{"h2", "http/1.1"},
+		delegatedCredsAlgs: [4]SignatureScheme{
+			ECDSAWithP256AndSHA256,
+			ECDSAWithP384AndSHA384,
+			ECDSAWithP521AndSHA512,
+			ECDSAWithSHA1,
+		},
+		ks: [2]KeyShare{
+			{Group: X25519},
+			{Group: CurveP256},
+		},
+		vers: [2]uint16{VersionTLS13, VersionTLS12},
+		sigAlgs: [11]SignatureScheme{
+			ECDSAWithP256AndSHA256,
+			ECDSAWithP384AndSHA384,
+			ECDSAWithP521AndSHA512,
+			PSSWithSHA256,
+			PSSWithSHA384,
+			PSSWithSHA512,
+			PKCS1WithSHA256,
+			PKCS1WithSHA384,
+			PKCS1WithSHA512,
+			ECDSAWithSHA1,
+			PKCS1WithSHA1,
+		},
+		pskModes:           [1]uint8{PskModeDHE},
+		recordSizeLimitExt: FakeRecordSizeLimitExtension{Limit: 0x4001},
+		echCipherSuites: [2]HPKESymmetricCipherSuite{
+			{
+				KdfId:  dicttls.HKDF_SHA256,
+				AeadId: dicttls.AEAD_AES_128_GCM,
+			},
+			{
+				KdfId:  dicttls.HKDF_SHA256,
+				AeadId: dicttls.AEAD_CHACHA20_POLY1305,
+			},
+		},
+		echPayloadLens: [1]uint16{223},
+	}
+	s.curvesExt.Curves = s.curves[:]
+	s.pointsExt.SupportedPoints = s.points[:]
+	s.alpnExt.AlpnProtocols = s.alpn[:]
+	s.delegatedCredsExt.SupportedSignatureAlgorithms = s.delegatedCredsAlgs[:]
+	s.ksExt.KeyShares = s.ks[:]
+	s.versExt.Versions = s.vers[:]
+	s.sigAlgExt.SupportedSignatureAlgorithms = s.sigAlgs[:]
+	s.pskExt.Modes = s.pskModes[:]
+	s.ech.CandidateCipherSuites = s.echCipherSuites[:]
+	s.ech.CandidatePayloadLens = s.echPayloadLens[:]
+
+	s.extensions = [15]TLSExtension{
+		&s.sni,
+		&s.ems,
+		&s.reneg,
+		&s.curvesExt,
+		&s.pointsExt,
+		&s.ticket,
+		&s.alpnExt,
+		&s.status,
+		&s.delegatedCredsExt,
+		&s.ksExt,
+		&s.versExt,
+		&s.sigAlgExt,
+		&s.pskExt,
+		&s.recordSizeLimitExt,
+		&s.ech,
+	}
+	s.spec = ClientHelloSpec{
+		TLSVersMin:         VersionTLS12,
+		TLSVersMax:         VersionTLS13,
+		CipherSuites:       s.cipherSuites[:],
+		CompressionMethods: s.compressionMethods[:],
+		Extensions:         s.extensions[:],
+	}
+	return &s.spec
+}
+
+// safari160PresetSlab packs the entire HelloSafari_16_0 / HelloSafari_Auto
+// ClientHelloSpec into a single heap allocation while maintaining per-connection isolation.
+type safari160PresetSlab struct {
+	spec               ClientHelloSpec
+	cipherSuites       [21]uint16
+	compressionMethods [1]uint8
+	extensions         [16]TLSExtension
+	grease1            UtlsGREASEExtension
+	grease2            UtlsGREASEExtension
+	sni                SNIExtension
+	ems                ExtendedMasterSecretExtension
+	reneg              RenegotiationInfoExtension
+	curvesExt          SupportedCurvesExtension
+	curves             [5]CurveID
+	pointsExt          SupportedPointsExtension
+	points             [1]uint8
+	alpnExt            ALPNExtension
+	alpn               [2]string
+	status             StatusRequestExtension
+	sigAlgExt          SignatureAlgorithmsExtension
+	sigAlgs            [11]SignatureScheme
+	sct                SCTExtension
+	ksExt              KeyShareExtension
+	ks                 [2]KeyShare
+	ksGreaseData       [1]byte
+	pskExt             PSKKeyExchangeModesExtension
+	pskModes           [1]uint8
+	versExt            SupportedVersionsExtension
+	vers               [5]uint16
+	compCertExt        UtlsCompressCertExtension
+	compCertAlgs       [1]CertCompressionAlgo
+	padding            UtlsPaddingExtension
+}
+
+func newSafari160PresetSpec() *ClientHelloSpec {
+	s := &safari160PresetSlab{
+		cipherSuites: [21]uint16{
+			GREASE_PLACEHOLDER,
+			TLS_AES_128_GCM_SHA256,
+			TLS_AES_256_GCM_SHA384,
+			TLS_CHACHA20_POLY1305_SHA256,
+			TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			TLS_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_RSA_WITH_AES_256_CBC_SHA,
+			TLS_RSA_WITH_AES_128_CBC_SHA,
+			FAKE_TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+			TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+		},
+		compressionMethods: [1]uint8{0x0},
+		reneg:              RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
+		curves:             [5]CurveID{GREASE_PLACEHOLDER, X25519, CurveP256, CurveP384, CurveP521},
+		points:             [1]uint8{0x0},
+		alpn:               [2]string{"h2", "http/1.1"},
+		sigAlgs: [11]SignatureScheme{
+			ECDSAWithP256AndSHA256,
+			PSSWithSHA256,
+			PKCS1WithSHA256,
+			ECDSAWithP384AndSHA384,
+			ECDSAWithSHA1,
+			PSSWithSHA384,
+			PSSWithSHA384,
+			PKCS1WithSHA384,
+			PSSWithSHA512,
+			PKCS1WithSHA512,
+			PKCS1WithSHA1,
+		},
+		pskModes:     [1]uint8{PskModeDHE},
+		vers:         [5]uint16{GREASE_PLACEHOLDER, VersionTLS13, VersionTLS12, VersionTLS11, VersionTLS10},
+		compCertAlgs: [1]CertCompressionAlgo{CertCompressionZlib},
+		padding:      UtlsPaddingExtension{GetPaddingLen: BoringPaddingStyle},
+	}
+	s.curvesExt.Curves = s.curves[:]
+	s.pointsExt.SupportedPoints = s.points[:]
+	s.alpnExt.AlpnProtocols = s.alpn[:]
+	s.sigAlgExt.SupportedSignatureAlgorithms = s.sigAlgs[:]
+	s.ks = [2]KeyShare{
+		{Group: GREASE_PLACEHOLDER, Data: s.ksGreaseData[:]},
+		{Group: X25519},
+	}
+	s.ksExt.KeyShares = s.ks[:]
+	s.pskExt.Modes = s.pskModes[:]
+	s.versExt.Versions = s.vers[:]
+	s.compCertExt.Algorithms = s.compCertAlgs[:]
+
+	s.extensions = [16]TLSExtension{
+		&s.grease1,
+		&s.sni,
+		&s.ems,
+		&s.reneg,
+		&s.curvesExt,
+		&s.pointsExt,
+		&s.alpnExt,
+		&s.status,
+		&s.sigAlgExt,
+		&s.sct,
+		&s.ksExt,
+		&s.pskExt,
+		&s.versExt,
+		&s.compCertExt,
+		&s.grease2,
+		&s.padding,
+	}
+	s.spec = ClientHelloSpec{
+		TLSVersMin:         VersionTLS10,
+		TLSVersMax:         VersionTLS13,
+		CipherSuites:       s.cipherSuites[:],
+		CompressionMethods: s.compressionMethods[:],
+		Extensions:         s.extensions[:],
+	}
+	return &s.spec
+}
+
+// ios14PresetSlab packs the entire HelloIOS_14 / HelloIOS_Auto ClientHelloSpec
+// into a single heap allocation while maintaining per-connection isolation.
+type ios14PresetSlab struct {
+	spec               ClientHelloSpec
+	cipherSuites       [27]uint16
+	compressionMethods [1]byte
+	extensions         [15]TLSExtension
+	grease1            UtlsGREASEExtension
+	grease2            UtlsGREASEExtension
+	sni                SNIExtension
+	ems                ExtendedMasterSecretExtension
+	reneg              RenegotiationInfoExtension
+	curvesExt          SupportedCurvesExtension
+	curves             [5]CurveID
+	pointsExt          SupportedPointsExtension
+	points             [1]byte
+	alpnExt            ALPNExtension
+	alpn               [2]string
+	status             StatusRequestExtension
+	sigAlgExt          SignatureAlgorithmsExtension
+	sigAlgs            [11]SignatureScheme
+	sct                SCTExtension
+	ksExt              KeyShareExtension
+	ks                 [2]KeyShare
+	ksGreaseData       [1]byte
+	pskExt             PSKKeyExchangeModesExtension
+	pskModes           [1]uint8
+	versExt            SupportedVersionsExtension
+	vers               [5]uint16
+	padding            UtlsPaddingExtension
+}
+
+func newIOS14PresetSpec() *ClientHelloSpec {
+	s := &ios14PresetSlab{
+		cipherSuites: [27]uint16{
+			GREASE_PLACEHOLDER,
+			TLS_AES_128_GCM_SHA256,
+			TLS_AES_256_GCM_SHA384,
+			TLS_CHACHA20_POLY1305_SHA256,
+			TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+			DISABLED_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+			TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+			TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+			DISABLED_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+			TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+			TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+			TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			TLS_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_RSA_WITH_AES_128_GCM_SHA256,
+			DISABLED_TLS_RSA_WITH_AES_256_CBC_SHA256,
+			TLS_RSA_WITH_AES_128_CBC_SHA256,
+			TLS_RSA_WITH_AES_256_CBC_SHA,
+			TLS_RSA_WITH_AES_128_CBC_SHA,
+			0xc008,
+			TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+			TLS_RSA_WITH_3DES_EDE_CBC_SHA,
+		},
+		compressionMethods: [1]byte{0x00},
+		reneg:              RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
+		curves:             [5]CurveID{CurveID(GREASE_PLACEHOLDER), X25519, CurveP256, CurveP384, CurveP521},
+		points:             [1]byte{0x00},
+		alpn:               [2]string{"h2", "http/1.1"},
+		sigAlgs: [11]SignatureScheme{
+			ECDSAWithP256AndSHA256,
+			PSSWithSHA256,
+			PKCS1WithSHA256,
+			ECDSAWithP384AndSHA384,
+			ECDSAWithSHA1,
+			PSSWithSHA384,
+			PSSWithSHA384,
+			PKCS1WithSHA384,
+			PSSWithSHA512,
+			PKCS1WithSHA512,
+			PKCS1WithSHA1,
+		},
+		pskModes: [1]uint8{PskModeDHE},
+		vers:     [5]uint16{GREASE_PLACEHOLDER, VersionTLS13, VersionTLS12, VersionTLS11, VersionTLS10},
+		padding:  UtlsPaddingExtension{GetPaddingLen: BoringPaddingStyle},
+	}
+	s.curvesExt.Curves = s.curves[:]
+	s.pointsExt.SupportedPoints = s.points[:]
+	s.alpnExt.AlpnProtocols = s.alpn[:]
+	s.sigAlgExt.SupportedSignatureAlgorithms = s.sigAlgs[:]
+	s.ks = [2]KeyShare{
+		{Group: CurveID(GREASE_PLACEHOLDER), Data: s.ksGreaseData[:]},
+		{Group: X25519},
+	}
+	s.ksExt.KeyShares = s.ks[:]
+	s.pskExt.Modes = s.pskModes[:]
+	s.versExt.Versions = s.vers[:]
+
+	s.extensions = [15]TLSExtension{
+		&s.grease1,
+		&s.sni,
+		&s.ems,
+		&s.reneg,
+		&s.curvesExt,
+		&s.pointsExt,
+		&s.alpnExt,
+		&s.status,
+		&s.sigAlgExt,
+		&s.sct,
+		&s.ksExt,
+		&s.pskExt,
+		&s.versExt,
+		&s.grease2,
+		&s.padding,
+	}
+	s.spec = ClientHelloSpec{
+		CipherSuites:       s.cipherSuites[:],
+		CompressionMethods: s.compressionMethods[:],
+		Extensions:         s.extensions[:],
+	}
+	return &s.spec
+}
+
 func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
 	ownSlices := false
 	if uconn.clientHelloSpec == nil {
@@ -2799,9 +3181,16 @@ func (uconn *UConn) applyPresetByID(id ClientHelloID) (err error) {
 		case helloCustom:
 			return nil
 		default:
-			if id == HelloChrome_133 {
+			switch id {
+			case HelloChrome_133:
 				uconn.clientHelloSpec = newChrome133PresetSpec()
-			} else {
+			case HelloFirefox_120:
+				uconn.clientHelloSpec = newFirefox120PresetSpec()
+			case HelloSafari_16_0:
+				uconn.clientHelloSpec = newSafari160PresetSpec()
+			case HelloIOS_14:
+				uconn.clientHelloSpec = newIOS14PresetSpec()
+			default:
 				spec, err := UTLSIdToSpec(id)
 				if err != nil {
 					return err

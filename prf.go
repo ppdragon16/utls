@@ -164,6 +164,13 @@ func extMasterFromPreMasterSecret(version uint16, suite *cipherSuite, preMasterS
 // secret, given the lengths of the MAC key, cipher key and IV, as defined in
 // RFC 2246, Section 6.3.
 func keysFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clientRandom, serverRandom []byte, macLen, keyLen, ivLen int) (clientMAC, serverMAC, clientKey, serverKey, clientIV, serverIV []byte) {
+	return keysFromMasterSecretInto(nil, version, suite, masterSecret, clientRandom, serverRandom, macLen, keyLen, ivLen)
+}
+
+// keysFromMasterSecretInto derives TLS 1.0–1.2 session keys into dst when
+// large enough, avoiding heap allocation for key material and allowing the
+// caller to clear the stack buffer immediately after cipher/AEAD construction.
+func keysFromMasterSecretInto(dst []byte, version uint16, suite *cipherSuite, masterSecret, clientRandom, serverRandom []byte, macLen, keyLen, ivLen int) (clientMAC, serverMAC, clientKey, serverKey, clientIV, serverIV []byte) {
 	var seedBuf [64]byte
 	var seed []byte
 	if len(serverRandom)+len(clientRandom) <= len(seedBuf) {
@@ -177,7 +184,13 @@ func keysFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clie
 	}
 
 	n := 2*macLen + 2*keyLen + 2*ivLen
-	keyMaterial := evalPRF(version, suite, masterSecret, keyExpansionLabel, seed, n)
+	var keyMaterial []byte
+	if version >= VersionTLS12 && len(dst) >= n {
+		_, hash := prfAndHashForVersion(version, suite)
+		keyMaterial = tls12.PRFByHashInto(hash, dst[:n], masterSecret, string(keyExpansionLabel), seed)
+	} else {
+		keyMaterial = evalPRF(version, suite, masterSecret, keyExpansionLabel, seed, n)
+	}
 	clientMAC = keyMaterial[:macLen]
 	keyMaterial = keyMaterial[macLen:]
 	serverMAC = keyMaterial[:macLen]
@@ -201,10 +214,32 @@ func newFinishedHash(version uint16, cipherSuite *cipherSuite) finishedHash {
 	prf, hash := prfAndHashForVersion(version, cipherSuite)
 	if hash != 0 {
 		// TLS 1.2 only ever reads h.client; avoid maintaining and hashing a duplicate h.server.
-		return finishedHash{hash.New(), nil, nil, nil, buffer, version, hash, prf}
+		return finishedHash{hash.New(), nil, nil, nil, buffer, version, hash, prf, false}
 	}
 
-	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, 0, prf}
+	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, 0, prf, false}
+}
+
+func newPooledFinishedHash(version uint16, cipherSuite *cipherSuite) finishedHash {
+	var buffer []byte
+	if version >= VersionTLS12 {
+		buffer = []byte{}
+	}
+
+	prf, hash := prfAndHashForVersion(version, cipherSuite)
+	if hash != 0 {
+		return finishedHash{PooledHashNew(hash), nil, nil, nil, buffer, version, hash, prf, true}
+	}
+
+	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, 0, prf, false}
+}
+
+func (h *finishedHash) release() {
+	if h.pooled && h.client != nil {
+		PooledHashPut(h.client)
+		h.client = nil
+		h.pooled = false
+	}
 }
 
 // A finishedHash calculates the hash of a set of handshake messages suitable
@@ -223,6 +258,7 @@ type finishedHash struct {
 	version uint16
 	hash    crypto.Hash
 	prf     prfFunc
+	pooled  bool
 }
 
 func (h *finishedHash) Write(msg []byte) (n int, err error) {

@@ -162,6 +162,7 @@ type context struct {
 	aead cipher.AEAD
 
 	baseNonce [12]byte
+	nonceBuf  [16]byte
 	nonceLen  uint8
 
 	seqNum uint128
@@ -338,15 +339,15 @@ func (s *Sender) Seal(aad, plaintext []byte) ([]byte, error) {
 }
 
 func (s *Sender) SealInto(dst, aad, plaintext []byte) ([]byte, error) {
-	var nonceBuf [16]byte
-	ciphertext := s.aead.Seal(dst, s.nextNonce(&nonceBuf), plaintext, aad)
+	ciphertext := s.aead.Seal(dst, s.nextNonce(&s.nonceBuf), plaintext, aad)
+	clear(s.nonceBuf[:])
 	s.incrementNonce()
 	return ciphertext, nil
 }
 
 func (r *Receipient) Open(aad, ciphertext []byte) ([]byte, error) {
-	var nonceBuf [16]byte
-	plaintext, err := r.aead.Open(nil, r.nextNonce(&nonceBuf), ciphertext, aad)
+	plaintext, err := r.aead.Open(nil, r.nextNonce(&r.nonceBuf), ciphertext, aad)
+	clear(r.nonceBuf[:])
 	if err != nil {
 		return nil, err
 	}

@@ -254,7 +254,7 @@ func (ka *ecdheKeyAgreement) generateServerKeyExchange(config *Config, cert *Cer
 		return nil, errors.New("tls: certificate cannot be used with the selected cipher suite")
 	}
 
-	var digestBuf [64]byte
+	digestBuf := digest64Pool.Get().(*[64]byte)
 	signed := hashForServerKeyExchangeInto(digestBuf[:0], sigType, sigHash, ka.version, clientHello.random, hello.random, serverECDHEParams)
 
 	signOpts := crypto.SignerOpts(sigHash)
@@ -262,6 +262,7 @@ func (ka *ecdheKeyAgreement) generateServerKeyExchange(config *Config, cert *Cer
 		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := priv.Sign(config.rand(), signed, signOpts)
+	digest64Pool.Put(digestBuf)
 	if err != nil {
 		return nil, errors.New("tls: failed to sign ECDHE parameters: " + err.Error())
 	}
@@ -388,9 +389,11 @@ func (ka *ecdheKeyAgreement) processServerKeyExchange(config *Config, clientHell
 	}
 	sig = sig[2:]
 
-	var digestBuf [64]byte
+	digestBuf := digest64Pool.Get().(*[64]byte)
 	signed := hashForServerKeyExchangeInto(digestBuf[:0], sigType, sigHash, ka.version, clientHello.random, serverHello.random, serverECDHEParams)
-	if err := verifyHandshakeSignature(sigType, cert.PublicKey, sigHash, signed, sig); err != nil {
+	err = verifyHandshakeSignature(sigType, cert.PublicKey, sigHash, signed, sig)
+	digest64Pool.Put(digestBuf)
+	if err != nil {
 		return errors.New("tls: invalid signature by the server certificate: " + err.Error())
 	}
 	clearPreMaster = false

@@ -1432,26 +1432,35 @@ type QUICTransportParametersExtension struct {
 }
 
 func (e *QUICTransportParametersExtension) Len() int {
-	return 4 + len(e.TransportParameters.Marshal())
+	return 4 + e.TransportParameters.marshaledLen()
 }
 
 func (e *QUICTransportParametersExtension) Read(b []byte) (int, error) {
-	marshaled := e.TransportParameters.Marshal()
-	if len(marshaled) > 0xffff {
+	bodyLen := e.TransportParameters.marshaledLen()
+	if bodyLen > 0xffff {
 		return 0, errors.New("utls: quic_transport_parameters extension length exceeds 65535")
 	}
-	extLen := 4 + len(marshaled)
+	extLen := 4 + bodyLen
 	if len(b) < extLen {
 		return 0, io.ErrShortBuffer
 	}
 
+	out := e.TransportParameters.appendMarshal(b[4:4])
+	if len(out) > 0xffff {
+		return 0, errors.New("utls: quic_transport_parameters extension length exceeds 65535")
+	}
+	if len(b) < 4+len(out) {
+		return 0, io.ErrShortBuffer
+	}
+	if len(out) > 0 && &out[0] != &b[4] {
+		copy(b[4:], out)
+	}
 	b[0] = byte(extensionQUICTransportParameters >> 8)
 	b[1] = byte(extensionQUICTransportParameters)
-	b[2] = byte(len(marshaled) >> 8)
-	b[3] = byte(len(marshaled))
-	copy(b[4:], marshaled)
+	b[2] = byte(len(out) >> 8)
+	b[3] = byte(len(out))
 
-	return extLen, io.EOF
+	return 4 + len(out), io.EOF
 }
 
 func (e *QUICTransportParametersExtension) writeToUConn(*UConn) error {
