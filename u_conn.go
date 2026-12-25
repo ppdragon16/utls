@@ -157,7 +157,7 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 		uconn.HandshakeState.Hello = hello.getPublicPtr()
 		uconn.HandshakeState.State13.KeyShareKeys = keySharePrivate.ToPublic()
 		uconn.HandshakeState.C = uconn.Conn
-		uconn.echCtx = ech
+		uconn.setECHCtx(ech)
 		uconn.clientHelloBuildStatus = BuildByGoTLS
 	} else {
 		uAssert(uconn.clientHelloBuildStatus == BuildByUtls || uconn.clientHelloBuildStatus == NotBuilt, "BuildHandshakeState failed: invalid call, client hello has already been built by go-tls")
@@ -482,10 +482,7 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	}
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
-	if c.echCtx != nil {
-		c.echCtx.releaseEncodedInner()
-		c.echCtx = nil
-	}
+	c.releaseECHCtx()
 
 	if c.handshakeErr == nil {
 		c.handshakes++
@@ -742,6 +739,12 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 	ech.releaseEncodedInner()
 	ech.encodedInner = encodedInner
 	ech.encodedInnerPool = innerPool
+	success := false
+	defer func() {
+		if !success {
+			ech.releaseEncodedInner()
+		}
+	}()
 
 	encryptedLen := len(encodedInner) + 16
 	payloadPlaceholder := hkdf.GetBufOrMake(encryptedLen)
@@ -786,6 +789,7 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		if len(encryptedInner) == len(payloadPlaceholder) {
 			copy(uconn.HandshakeState.Hello.Raw[extDataOff+payloadOff:extDataOff+len(outerECHExt)], encryptedInner)
 			ech.outerECHPayload = outerECHExt
+			success = true
 			return nil
 		}
 		outerECHExt, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
@@ -812,6 +816,7 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 		return err
 	}
 
+	success = true
 	return nil
 
 }
@@ -822,7 +827,7 @@ func (uconn *UConn) MarshalClientHello() error {
 		// sealed a ClientHello (HPKE Sender seqNum is stateful). Otherwise
 		// build a fresh ECH context without invoking makeClientHello's wasted
 		// ML-KEM-768/ECDHE key generation.
-		ech := uconn.echCtx
+		ech := uconn.currentECHCtx()
 		if ech == nil || ech.innerHello != nil {
 			var err error
 			ech, err = uconn.makeECHClientContext()
@@ -878,7 +883,7 @@ func (uconn *UConn) MarshalClientHello() error {
 			return err
 		}
 
-		uconn.echCtx = ech
+		uconn.setECHCtx(ech)
 		return nil
 	}
 
@@ -1065,20 +1070,60 @@ func (uconn *UConn) setRawHelloBuf(raw []byte) {
 	}
 }
 
+func (uconn *UConn) takeECHCtxLocked() *echClientContext {
+	ech := uconn.echCtx
+	uconn.echCtx = nil
+	return ech
+}
+
+func (uconn *UConn) currentECHCtx() *echClientContext {
+	uconn.rawHelloMu.Lock()
+	ech := uconn.echCtx
+	uconn.rawHelloMu.Unlock()
+	return ech
+}
+
+func (uconn *UConn) setECHCtx(ech *echClientContext) {
+	uconn.rawHelloMu.Lock()
+	old := uconn.echCtx
+	if old == ech {
+		old = nil
+	}
+	uconn.echCtx = ech
+	uconn.rawHelloMu.Unlock()
+	if old != nil {
+		old.releaseEncodedInner()
+	}
+}
+
+func (uconn *UConn) releaseECHCtx() {
+	uconn.rawHelloMu.Lock()
+	old := uconn.takeECHCtxLocked()
+	uconn.rawHelloMu.Unlock()
+	if old != nil {
+		old.releaseEncodedInner()
+	}
+}
+
 func (uconn *UConn) enterHandshake() func() {
 	uconn.rawHelloMu.Lock()
 	uconn.inHandshake = true
 	uconn.rawHelloMu.Unlock()
 	return func() {
 		var buf []byte
+		var ech *echClientContext
 		uconn.rawHelloMu.Lock()
 		uconn.inHandshake = false
 		if uconn.helloClosed {
 			buf = uconn.takeRawHelloBufLocked()
+			ech = uconn.takeECHCtxLocked()
 		}
 		uconn.rawHelloMu.Unlock()
 		if buf != nil {
 			putBuf(buf)
+		}
+		if ech != nil {
+			ech.releaseEncodedInner()
 		}
 	}
 }
@@ -1086,14 +1131,19 @@ func (uconn *UConn) enterHandshake() func() {
 func (uconn *UConn) Close() error {
 	err := uconn.Conn.Close()
 	var buf []byte
+	var ech *echClientContext
 	uconn.rawHelloMu.Lock()
 	uconn.helloClosed = true
 	if !uconn.inHandshake {
 		buf = uconn.takeRawHelloBufLocked()
+		ech = uconn.takeECHCtxLocked()
 	}
 	uconn.rawHelloMu.Unlock()
 	if buf != nil {
 		putBuf(buf)
+	}
+	if ech != nil {
+		ech.releaseEncodedInner()
 	}
 	return err
 }

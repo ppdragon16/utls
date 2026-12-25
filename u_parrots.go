@@ -2837,7 +2837,7 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 	uconn.HandshakeState.Hello = hello
 	uconn.keyShareKeysVal = KeySharePrivateKeys{}
 	uconn.HandshakeState.State13.KeyShareKeys = &uconn.keyShareKeysVal
-	uconn.echCtx = ech
+	uconn.setECHCtx(ech)
 
 	if len(p.CompressionMethods) > 0 {
 		if ownSlices {

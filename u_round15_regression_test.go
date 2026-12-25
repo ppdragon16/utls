@@ -162,3 +162,121 @@ func TestQUICTransportParametersExtensionReflectsMutations(t *testing.T) {
 		t.Fatalf("Read() = (%d, %v), want (%d, io.EOF)", n, err, secondLen)
 	}
 }
+
+func TestECHEncodedInnerReleasedOnRebuildErrorAndClose(t *testing.T) {
+	echList := testValidECHConfigList(t)
+
+	t.Run("second MarshalClientHello releases previous echCtx buffer", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		cfg := &Config{
+			ServerName:                     "secret.internal",
+			EncryptedClientHelloConfigList: echList,
+		}
+		uconn := UClient(c1, cfg, HelloChrome_133)
+		if err := uconn.BuildHandshakeState(); err != nil {
+			t.Fatal(err)
+		}
+		firstECH := uconn.echCtx
+		if firstECH == nil || firstECH.encodedInnerPool == nil || len(firstECH.encodedInner) == 0 {
+			t.Fatalf("expected populated echCtx after first BuildHandshakeState: %+v", firstECH)
+		}
+		// Trigger a second MarshalClientHello (same path as Handshake() after BuildHandshakeState()).
+		if err := uconn.MarshalClientHello(); err != nil {
+			t.Fatal(err)
+		}
+		if uconn.echCtx == firstECH {
+			t.Fatal("expected second MarshalClientHello to allocate a fresh echCtx")
+		}
+		if firstECH.encodedInner != nil || firstECH.encodedInnerPool != nil {
+			t.Fatalf("previous echCtx encodedInner was not released on second MarshalClientHello")
+		}
+		// Close without Handshake() must release the current echCtx too.
+		secondECH := uconn.echCtx
+		if err := uconn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if uconn.echCtx != nil {
+			t.Fatal("uconn.echCtx must be nil after Close()")
+		}
+		if secondECH.encodedInner != nil || secondECH.encodedInnerPool != nil {
+			t.Fatal("current echCtx encodedInner was not released on Close()")
+		}
+	})
+
+	t.Run("error in computeAndUpdateOuterECHExtension releases encodedInner", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		cfg := &Config{
+			ServerName:                     "secret.internal",
+			EncryptedClientHelloConfigList: echList,
+		}
+		uconn := UClient(c1, cfg, HelloChrome_133)
+		if err := uconn.BuildHandshakeState(); err != nil {
+			t.Fatal(err)
+		}
+		// Strip the ECH extension so computeAndUpdateOuterECHExtension errors
+		// after encoding encodedInner into innerPool.
+		filtered := uconn.Extensions[:0]
+		for _, ext := range uconn.Extensions {
+			if _, ok := ext.(EncryptedClientHelloExtension); ok {
+				continue
+			}
+			filtered = append(filtered, ext)
+		}
+		uconn.Extensions = filtered
+		ech, err := uconn.makeECHClientContext()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner, err := uconn.makeECHInnerClientHello()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := uconn.computeAndUpdateOuterECHExtension(inner, ech, true); err == nil {
+			t.Fatal("expected error when EncryptedClientHelloExtension is missing")
+		}
+		if ech.encodedInner != nil || ech.encodedInnerPool != nil {
+			t.Fatal("ech.encodedInner / encodedInnerPool leaked on error path")
+		}
+		_ = uconn.Close()
+	})
+}
+
+func TestVersionInformationGREASEIdempotentAcrossCalls(t *testing.T) {
+	ext := &QUICTransportParametersExtension{
+		TransportParameters: TransportParameters{
+			&VersionInformation{
+				ChoosenVersion:    VERSION_1,
+				AvailableVersions: []uint32{VERSION_1, VERSION_GREASE, VERSION_GREASE},
+			},
+		},
+	}
+	first := make([]byte, ext.Len())
+	n, err := ext.Read(first)
+	if err != io.EOF || n != len(first) {
+		t.Fatalf("first Read() = (%d, %v), want (%d, io.EOF)", n, err, len(first))
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := make([]byte, ext.Len())
+			n, err := ext.Read(got)
+			if err != io.EOF || n != len(got) {
+				t.Errorf("Read() = (%d, %v), want (%d, io.EOF)", n, err, len(got))
+				return
+			}
+			if !bytes.Equal(got, first) {
+				t.Errorf("non-idempotent QUICTransportParametersExtension across calls: got %x want %x", got, first)
+			}
+		}()
+	}
+	wg.Wait()
+}

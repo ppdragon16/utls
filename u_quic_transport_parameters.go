@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/big"
+	"sync/atomic"
 
 	"github.com/refraction-networking/utls/internal/quicvarint"
 )
@@ -231,6 +232,10 @@ type VersionInformation struct {
 	AvailableVersions []uint32 // Also known as "Other Versions" in early drafts.
 
 	LegacyID bool // If true, use the legacy-assigned ID (0xff73db) instead of the RFC-assigned one (0x11).
+
+	// greaseVersion caches the lazily generated GREASE version so repeated
+	// serializations (e.g. TLS 1.3 HelloRetryRequest) emit identical bytes.
+	greaseVersion uint32
 }
 
 const (
@@ -248,14 +253,32 @@ func (v *VersionInformation) ID() uint64 {
 	return version_information
 }
 
+func (v *VersionInformation) resolveGREASEVersion(slot int) uint32 {
+	base := atomic.LoadUint32(&v.greaseVersion)
+	if base == 0 {
+		candidate := v.GetGREASEVersion()
+		if atomic.CompareAndSwapUint32(&v.greaseVersion, 0, candidate) {
+			base = candidate
+		} else {
+			base = atomic.LoadUint32(&v.greaseVersion)
+		}
+	}
+	if slot == 0 {
+		return base
+	}
+	return ((base + uint32(slot)*0x10101010) & 0xf0f0f0f0) | 0x0a0a0a0a
+}
+
 func (v *VersionInformation) Value() []byte {
 	var b []byte
 	b = binary.BigEndian.AppendUint32(b, v.ChoosenVersion)
+	greaseSlot := 0
 	for _, version := range v.AvailableVersions {
 		if version != VERSION_GREASE {
 			b = binary.BigEndian.AppendUint32(b, version)
 		} else {
-			b = binary.BigEndian.AppendUint32(b, v.GetGREASEVersion())
+			b = binary.BigEndian.AppendUint32(b, v.resolveGREASEVersion(greaseSlot))
+			greaseSlot++
 		}
 	}
 	return b
