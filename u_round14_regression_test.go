@@ -76,6 +76,38 @@ func TestUConnALPSRequiresOfferedALPNProtocol(t *testing.T) {
 	if err := hs.utlsReadServerParameters(ee); err != nil {
 		t.Fatalf("expected ALPS 17613 to succeed for offered h2 protocol, got %v", err)
 	}
+
+	// Empty SupportedProtocols in ApplicationSettingsExtension / ApplicationSettingsExtensionNew
+	// must NOT enable offeredALPSMask or bypass the ALPN protocol check.
+	for _, tc := range []struct {
+		name      string
+		ext       TLSExtension
+		codepoint uint16
+	}{
+		{"old_empty", &ApplicationSettingsExtension{}, utlsExtensionApplicationSettings},
+		{"new_empty", &ApplicationSettingsExtensionNew{}, utlsExtensionApplicationSettingsNew},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p1, p2 := net.Pipe()
+			defer p1.Close()
+			defer p2.Close()
+
+			cu := UClient(p1, &Config{ServerName: "example.com"}, HelloCustom)
+			cu.Extensions = []TLSExtension{tc.ext}
+			if err := cu.ApplyConfig(); err != nil {
+				t.Fatalf("ApplyConfig: %v", err)
+			}
+			cu.vers = VersionTLS13
+			cu.clientProtocol = "http/1.1"
+
+			chs := &clientHandshakeStateTLS13{c: cu.Conn, uconn: cu}
+			cee := &encryptedExtensionsMsg{}
+			cee.utls.applicationSettingsCodepoint = tc.codepoint
+			if err := chs.utlsReadServerParameters(cee); err == nil {
+				t.Fatalf("expected empty %s ALPS extension to reject server ALPS", tc.name)
+			}
+		})
+	}
 }
 
 func TestUConnECHRejectsUnsolicitedCompressedCertificate(t *testing.T) {

@@ -790,8 +790,10 @@ type ApplicationSettingsExtension struct {
 }
 
 func (e *ApplicationSettingsExtension) writeToUConn(uc *UConn) error {
-	uc.utls.offeredALPSMask |= 1
-	uc.utls.offeredALPSOld = append(uc.utls.offeredALPSOld, e.SupportedProtocols...)
+	if len(e.SupportedProtocols) > 0 {
+		uc.utls.offeredALPSMask |= 1
+		uc.utls.offeredALPSOld = append(uc.utls.offeredALPSOld, e.SupportedProtocols...)
+	}
 	return nil
 }
 
@@ -835,8 +837,10 @@ type ApplicationSettingsExtensionNew struct {
 }
 
 func (e *ApplicationSettingsExtensionNew) writeToUConn(uc *UConn) error {
-	uc.utls.offeredALPSMask |= 2
-	uc.utls.offeredALPSNew = append(uc.utls.offeredALPSNew, e.SupportedProtocols...)
+	if len(e.SupportedProtocols) > 0 {
+		uc.utls.offeredALPSMask |= 2
+		uc.utls.offeredALPSNew = append(uc.utls.offeredALPSNew, e.SupportedProtocols...)
+	}
 	return nil
 }
 
