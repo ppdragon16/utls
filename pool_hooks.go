@@ -128,20 +128,26 @@ var (
 	sha384HashType = reflect.TypeOf(sha512.New384())
 )
 
-// PooledHashPut resets h and returns it to the appropriate pool only when its
-// concrete type matches stdlib SHA-256 or SHA-384, preventing callers from
-// poisoning the TLS 1.3 hash pools with unrelated 32B/48B hashes.
+// PooledHashPut resets h and returns it to the appropriate pool only when both
+// its concrete type and digest size match stdlib SHA-256 or SHA-384. Checking
+// Size() alongside reflect.TypeOf is required because crypto/sha256.New224()
+// shares *sha256.Digest with sha256.New(), and crypto/sha512.New() (SHA-512)
+// shares *sha512.Digest with sha512.New384().
 func PooledHashPut(h hash.Hash) {
 	if h == nil {
 		return
 	}
 	switch reflect.TypeOf(h) {
 	case sha256HashType:
-		h.Reset()
-		sha256HashPool.Put(h)
+		if h.Size() == sha256.Size {
+			h.Reset()
+			sha256HashPool.Put(h)
+		}
 	case sha384HashType:
-		h.Reset()
-		sha384HashPool.Put(h)
+		if h.Size() == sha512.Size384 {
+			h.Reset()
+			sha384HashPool.Put(h)
+		}
 	}
 }
 
