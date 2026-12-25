@@ -592,6 +592,8 @@ func (c *UConn) Write(b []byte) (int, error) {
 
 func (uconn *UConn) ApplyConfig() error {
 	uconn.utls.offeredALPSMask = 0
+	uconn.utls.offeredALPSOld = nil
+	uconn.utls.offeredALPSNew = nil
 	for _, ext := range uconn.Extensions {
 		err := ext.writeToUConn(uconn)
 		if err != nil {
@@ -840,9 +842,11 @@ func (uconn *UConn) MarshalClientHello() error {
 		// copy compressed extensions to the ClientHelloInner
 		inner.keyShares = KeyShares(uconn.HandshakeState.Hello.KeyShares).ToPrivate()
 		inner.supportedSignatureAlgorithms = uconn.HandshakeState.Hello.SupportedSignatureAlgorithms
+		inner.supportedSignatureAlgorithmsCert = uconn.HandshakeState.Hello.SupportedSignatureAlgorithmsCert
 		inner.sessionId = uconn.HandshakeState.Hello.SessionId
 		inner.supportedCurves = uconn.HandshakeState.Hello.SupportedCurves
 		inner.alpnProtocols = uconn.HandshakeState.Hello.AlpnProtocols
+		inner.pskModes = uconn.HandshakeState.Hello.PskModes
 		if len(uconn.HandshakeState.Hello.CipherSuites) > 0 {
 			var innerSuites []uint16
 			fips := fips140tls.Required()
@@ -1088,10 +1092,14 @@ func (uconn *UConn) Close() error {
 
 // get current state of cipher and encrypt zeros to get keystream
 func (uconn *UConn) GetOutKeystream(length int) ([]byte, error) {
+	if length < 0 {
+		return nil, errors.New("utls: negative keystream length")
+	}
 	zeros := make([]byte, length)
 
+	uconn.out.Lock()
+	defer uconn.out.Unlock()
 	if outCipher, ok := uconn.out.cipher.(cipher.AEAD); ok {
-		// AEAD.Seal() does not mutate internal state, other ciphers might
 		return outCipher.Seal(nil, uconn.out.seq[:], zeros, nil), nil
 	}
 	return nil, errors.New("could not convert OutCipher to cipher.AEAD")
@@ -1296,6 +1304,8 @@ type utlsConnExtraFields struct {
 	localApplicationSettings     []byte
 	applicationSettingsCodepoint uint16
 	offeredALPSMask              uint8 // bit 0: 17513, bit 1: 17613
+	offeredALPSOld               []string
+	offeredALPSNew               []string
 
 	sessionController *sessionController
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/andybalholm/brotli"
@@ -23,6 +24,10 @@ import (
 // This function is called by (*clientHandshakeStateTLS13).readServerCertificate()
 // to retrieve the certificate out of a message read by (*Conn).readHandshake()
 func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (processedMsg any, decompressedBuf []byte, err error) {
+	if hs.c.echAccepted {
+		// ClientHelloInner does not advertise compress_certificate (27).
+		return nil, nil, nil
+	}
 	for _, ext := range hs.uconn.Extensions {
 		switch ext.(type) {
 		case *UtlsCompressCertExtension:
@@ -259,11 +264,14 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerParameters(encryptedExtension
 	codepoint := encryptedExtensions.utls.applicationSettingsCodepoint
 	if codepoint != 0 {
 		var neededMask uint8
+		var offeredProtos []string
 		switch codepoint {
 		case utlsExtensionApplicationSettings:
 			neededMask = 1
+			offeredProtos = hs.c.utls.offeredALPSOld
 		case utlsExtensionApplicationSettingsNew:
 			neededMask = 2
+			offeredProtos = hs.c.utls.offeredALPSNew
 		}
 		if hs.c.echAccepted || neededMask == 0 || hs.c.utls.offeredALPSMask&neededMask == 0 {
 			return errors.New("tls: server sent unsolicited application settings extension")
@@ -273,6 +281,9 @@ func (hs *clientHandshakeStateTLS13) utlsReadServerParameters(encryptedExtension
 		}
 		if len(hs.uconn.clientProtocol) == 0 {
 			return errors.New("tls: server sent application settings without ALPN")
+		}
+		if len(offeredProtos) > 0 && !slices.Contains(offeredProtos, hs.uconn.clientProtocol) {
+			return errors.New("tls: server sent application settings for unoffered ALPN protocol")
 		}
 	}
 

@@ -70,6 +70,12 @@ func (c *cipherSuiteTLS13) exportKeyingMaterial(s *tls13.MasterSecret, transcrip
 // into a connection EKM closure without retaining the MasterSecret.
 func (c *cipherSuiteTLS13) exportKeyingMaterialFromSecret(expMasterSecret *tls13.ExporterMasterSecret) func(string, []byte, int) ([]byte, error) {
 	return func(label string, context []byte, length int) ([]byte, error) {
+		if length < 0 || length > 255*c.hash.Size() {
+			return nil, errors.New("crypto/tls: ExportKeyingMaterial length out of range")
+		}
+		if len("tls13 ")+len(label) > 255 {
+			return nil, errors.New("crypto/tls: ExportKeyingMaterial label too long")
+		}
 		return expMasterSecret.Exporter(label, context, length), nil
 	}
 }

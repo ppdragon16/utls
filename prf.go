@@ -343,6 +343,12 @@ func ekmFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clien
 			// These values are reserved and may not be used.
 			return nil, fmt.Errorf("crypto/tls: reserved ExportKeyingMaterial label: %s", label)
 		}
+		if length < 0 {
+			return nil, errors.New("crypto/tls: negative ExportKeyingMaterial length")
+		}
+		if context != nil && len(context) >= 1<<16 {
+			return nil, fmt.Errorf("crypto/tls: ExportKeyingMaterial context too long")
+		}
 
 		seedLen := len(serverRandom) + len(clientRandom)
 		if context != nil {
@@ -356,9 +362,6 @@ func ekmFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clien
 		seed = append(seed, serverRandom...)
 
 		if context != nil {
-			if len(context) >= 1<<16 {
-				return nil, fmt.Errorf("crypto/tls: ExportKeyingMaterial context too long")
-			}
 			seed = append(seed, byte(len(context)>>8), byte(len(context)))
 			seed = append(seed, context...)
 		}

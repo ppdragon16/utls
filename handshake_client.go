@@ -466,6 +466,9 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	// protect the application from a faulty ClientSessionCache implementation.
 	// [UTLS SECTION START]
 	if !c.config.InsecureSkipTimeVerify {
+		if len(session.peerCertificates) == 0 {
+			return nil, nil, nil, nil
+		}
 		if c.config.time().After(session.peerCertificates[0].NotAfter) {
 			// Expired certificate, delete the entry.
 			c.config.ClientSessionCache.Put(cacheKey, nil)
@@ -474,7 +477,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	}
 	// [UTLS SECTION END]
 	if !c.config.InsecureSkipVerify {
-		if len(session.verifiedChains) == 0 {
+		if len(session.verifiedChains) == 0 || len(session.peerCertificates) == 0 {
 			// The original connection had InsecureSkipVerify, while this doesn't.
 			return nil, nil, nil, nil
 		}
@@ -532,9 +535,9 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 		isBuildByUtls := c.utls.sessionController != nil && !c.utls.sessionController.shouldLoadSessionWriteBinders()
 		if c.quic.enableSessionEvents {
 			resumeSession := session
-			if isBuildByUtls && session.EarlyData {
-				// uTLS custom presets do not marshal an early_data extension, so
-				// do not advertise 0-RTT early data to the QUIC stack.
+			if (echInner || isBuildByUtls) && session.EarlyData {
+				// Neither ECH inner hellos nor BuildByUtls presets advertise
+				// early_data, so do not signal 0-RTT early data to QUIC.
 				sCopy := *session
 				sCopy.EarlyData = false
 				resumeSession = &sCopy

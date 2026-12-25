@@ -346,6 +346,9 @@ func (e *SupportedPointsExtension) Len() int {
 }
 
 func (e *SupportedPointsExtension) Read(b []byte) (int, error) {
+	if len(e.SupportedPoints) > 0xff {
+		return 0, errors.New("utls: supported_points length exceeds 255")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
@@ -788,6 +791,7 @@ type ApplicationSettingsExtension struct {
 
 func (e *ApplicationSettingsExtension) writeToUConn(uc *UConn) error {
 	uc.utls.offeredALPSMask |= 1
+	uc.utls.offeredALPSOld = append(uc.utls.offeredALPSOld, e.SupportedProtocols...)
 	return nil
 }
 
@@ -832,6 +836,7 @@ type ApplicationSettingsExtensionNew struct {
 
 func (e *ApplicationSettingsExtensionNew) writeToUConn(uc *UConn) error {
 	uc.utls.offeredALPSMask |= 2
+	uc.utls.offeredALPSNew = append(uc.utls.offeredALPSNew, e.SupportedProtocols...)
 	return nil
 }
 
@@ -1092,6 +1097,9 @@ func (e *UtlsPaddingExtension) writeToUConn(uc *UConn) error {
 
 func (e *UtlsPaddingExtension) Len() int {
 	if e.WillPad {
+		if e.PaddingLen < 0 {
+			return -1
+		}
 		return 4 + e.PaddingLen
 	} else {
 		return 0
@@ -1107,6 +1115,9 @@ func (e *UtlsPaddingExtension) Update(clientHelloUnpaddedLen int) {
 func (e *UtlsPaddingExtension) Read(b []byte) (int, error) {
 	if !e.WillPad {
 		return 0, io.EOF
+	}
+	if e.PaddingLen < 0 || e.PaddingLen > 0xffff {
+		return 0, errors.New("utls: invalid padding length")
 	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
@@ -1680,11 +1691,14 @@ func (e *RenegotiationInfoExtension) Len() int {
 }
 
 func (e *RenegotiationInfoExtension) Read(b []byte) (int, error) {
+	dataLen := len(e.RenegotiatedConnection)
+	if dataLen > 0xff {
+		return 0, errors.New("utls: renegotiation_info length exceeds 255")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}
 
-	dataLen := len(e.RenegotiatedConnection)
 	extBodyLen := 1 + dataLen
 
 	b[0] = byte(extensionRenegotiationInfo >> 8)
@@ -1838,6 +1852,9 @@ func (e *FakeTokenBindingExtension) Len() int {
 }
 
 func (e *FakeTokenBindingExtension) Read(b []byte) (int, error) {
+	if len(e.KeyParameters) > 0xff {
+		return 0, errors.New("utls: token_binding key parameters length exceeds 255")
+	}
 	if len(b) < e.Len() {
 		return 0, io.ErrShortBuffer
 	}

@@ -76,9 +76,11 @@ type utlsEncryptedExtensionsMsgExtraFields struct {
 
 func (m *encryptedExtensionsMsg) utlsUnmarshal(extension uint16, extData cryptobyte.String) bool {
 	switch extension {
-	case utlsExtensionApplicationSettings:
-		fallthrough
-	case utlsExtensionApplicationSettingsNew:
+	case utlsExtensionApplicationSettings, utlsExtensionApplicationSettingsNew:
+		// Reject seeing both ALPS codepoints in the same EncryptedExtensions.
+		if m.utls.applicationSettingsCodepoint != 0 {
+			return false
+		}
 		m.utls.applicationSettingsCodepoint = extension
 		m.utls.applicationSettings = bytes.Clone(extData)
 	}

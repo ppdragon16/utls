@@ -1153,12 +1153,36 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
+	var seenStack [16]uint16
+	seen := seenStack[:0]
+	var seenMap map[uint16]struct{}
 	for !extensions.Empty() {
 		var extension uint16
 		var extData cryptobyte.String
 		if !extensions.ReadUint16(&extension) ||
 			!extensions.ReadUint16LengthPrefixed(&extData) {
 			return false
+		}
+		if seenMap != nil {
+			if _, dup := seenMap[extension]; dup {
+				return false
+			}
+			seenMap[extension] = struct{}{}
+		} else {
+			for _, id := range seen {
+				if id == extension {
+					return false
+				}
+			}
+			if len(seen) < cap(seen) {
+				seen = append(seen, extension)
+			} else {
+				seenMap = make(map[uint16]struct{}, len(seen)+4)
+				for _, id := range seen {
+					seenMap[id] = struct{}{}
+				}
+				seenMap[extension] = struct{}{}
+			}
 		}
 
 		switch extension {
