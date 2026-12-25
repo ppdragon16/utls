@@ -57,9 +57,10 @@ type serverHandshakeStateTLS13 struct {
 	sharedKey      []byte
 	masterSecret   *tls13.MasterSecret
 	trafficSecret  []byte // client_application_traffic_secret_0
-	transcript     hash.Hash
-	clientFinished []byte
-	echContext     *echServerContext
+	transcript        hash.Hash
+	clientFinished    []byte
+	clientFinishedBuf [64]byte
+	echContext        *echServerContext
 }
 
 func (hs *serverHandshakeStateTLS13) handshake() error {
@@ -1027,7 +1028,7 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
 func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
 	c := hs.c
 
-	hs.clientFinished = hs.suite.finishedHash(c.in.trafficSecret, hs.transcript)
+	hs.clientFinished = hkdf.TLS13FinishedHashInto(hs.suite.hash, hs.clientFinishedBuf[:0], c.in.trafficSecret, hs.transcript)
 	if len(hs.clientFinished) <= 60 {
 		var stackBuf [64]byte
 		stackBuf[0] = typeFinished
@@ -1058,8 +1059,15 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 	}
 	// ticket_nonce, which must be unique per connection, is always left at
 	// zero because we only ever send one ticket per connection.
-	psk := tls13.ExpandLabel(suite.hash, c.resumptionSecret, "resumption",
-		nil, suite.hash.Size())
+	var pskBuf [64]byte
+	var psk []byte
+	if c.config.WrapSession != nil {
+		psk = tls13.ExpandLabel(suite.hash, c.resumptionSecret, "resumption",
+			nil, suite.hash.Size())
+	} else {
+		defer clear(pskBuf[:])
+		psk = hkdf.ExpandTLS13LabelInto(suite.hash, pskBuf[:suite.hash.Size()], c.resumptionSecret, "resumption", nil)
+	}
 
 	m := new(newSessionTicketMsgTLS13)
 
@@ -1074,19 +1082,10 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 			return err
 		}
 	} else {
-		stateBuf := getBuf(256)[:0]
-		stateBytes, err := state.appendBytes(stateBuf)
+		var err error
+		m.label, err = c.config.encryptSessionState(state, c.ticketKeys)
 		if err != nil {
-			clear(stateBuf[:cap(stateBuf)])
-			putBuf(stateBuf)
 			c.sendAlert(alertInternalError)
-			return err
-		}
-		m.label, err = c.config.encryptTicket(stateBytes, c.ticketKeys)
-		clear(stateBytes)
-		clear(stateBuf[:cap(stateBuf)])
-		putBuf(stateBuf)
-		if err != nil {
 			return err
 		}
 	}

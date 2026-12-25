@@ -220,7 +220,11 @@ func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, e
 
 // func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, error) {
 func encodeInnerClientHelloReorderOuterExts(inner *clientHelloMsg, maxNameLength int, outerExts []uint16) ([]byte, error) { // uTLS
-	b := cryptobyte.NewBuilder(make([]byte, 0, 512))
+	return encodeInnerClientHelloReorderOuterExtsInto(make([]byte, 0, 512), inner, maxNameLength, outerExts)
+}
+
+func encodeInnerClientHelloReorderOuterExtsInto(dst []byte, inner *clientHelloMsg, maxNameLength int, outerExts []uint16) ([]byte, error) { // uTLS
+	b := cryptobyte.NewBuilder(dst)
 	if err := inner.marshalMsgReorderOuterExtsTo(b, true, outerExts); err != nil {
 		return nil, err
 	}
@@ -441,7 +445,13 @@ func computeAndUpdateOuterECHExtension(outer, inner *clientHelloMsg, ech *echCli
 	if useKey {
 		encapKey = ech.encapsulatedKey
 	}
-	encodedInner, err := encodeInnerClientHello(inner, int(ech.config.MaxNameLength))
+	innerBuf := getBuf(512)[:0]
+	encodedInner, err := encodeInnerClientHelloReorderOuterExtsInto(innerBuf, inner, int(ech.config.MaxNameLength), nil)
+	defer func() {
+		clear(encodedInner)
+		clear(innerBuf[:cap(innerBuf)])
+		putBuf(innerBuf)
+	}()
 	if err != nil {
 		return err
 	}
@@ -452,22 +462,35 @@ func computeAndUpdateOuterECHExtension(outer, inner *clientHelloMsg, ech *echCli
 	payloadPlaceholder := hkdf.GetBufOrMake(encryptedLen)
 	defer hkdf.PutBufIfSet(payloadPlaceholder)
 	clear(payloadPlaceholder)
-	outer.encryptedClientHello, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, payloadPlaceholder)
+	outerECHExt, err := generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, payloadPlaceholder)
 	if err != nil {
 		return err
 	}
-	serializedOuter, err := outer.marshal()
+	outer.encryptedClientHello = outerECHExt
+	outerBuf := getBuf(512)[:0]
+	ob := cryptobyte.NewBuilder(outerBuf)
+	err = outer.marshalTo(ob)
+	var serializedOuter []byte
+	if err == nil {
+		serializedOuter, err = ob.Bytes()
+	}
+	defer func() {
+		putBuf(outerBuf)
+	}()
 	if err != nil {
 		return err
 	}
 	serializedOuter = serializedOuter[4:] // strip the four byte prefix
-	encryptedInner, err := ech.hpkeContext.Seal(serializedOuter, encodedInner)
+	payloadOff := len(outerECHExt) - encryptedLen
+	encryptedInner, err := ech.hpkeContext.SealInto(outerECHExt[payloadOff:payloadOff], serializedOuter, encodedInner)
 	if err != nil {
 		return err
 	}
-	outer.encryptedClientHello, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
-	if err != nil {
-		return err
+	if len(encryptedInner) != encryptedLen {
+		outer.encryptedClientHello, err = generateOuterECHExt(ech.config.ConfigID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -1053,7 +1053,8 @@ func (hs *clientHandshakeState) readFinished(out []byte) error {
 		return unexpectedMessageError(serverFinished, msg)
 	}
 
-	verify := hs.finishedHash.serverSum(hs.masterSecret)
+	var verifyBuf [finishedVerifyLength]byte
+	verify := hs.finishedHash.serverSumInto(verifyBuf[:], hs.masterSecret)
 	if len(verify) != len(serverFinished.verifyData) ||
 		subtle.ConstantTimeCompare(verify, serverFinished.verifyData) != 1 {
 		c.sendAlert(alertHandshakeFailure)
@@ -1124,12 +1125,12 @@ func (hs *clientHandshakeState) sendFinished(out []byte) error {
 		return err
 	}
 
-	finished := new(finishedMsg)
-	finished.verifyData = hs.finishedHash.clientSum(hs.masterSecret)
-	if _, err := hs.c.writeHandshakeRecord(finished, &hs.finishedHash); err != nil {
+	var verifyBuf [finishedVerifyLength]byte
+	verifyData := hs.finishedHash.clientSumInto(verifyBuf[:], hs.masterSecret)
+	if _, err := hs.c.writeFinishedRecord(verifyData, &hs.finishedHash); err != nil {
 		return err
 	}
-	copy(out, finished.verifyData)
+	copy(out, verifyData)
 	return nil
 }
 

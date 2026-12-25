@@ -261,16 +261,44 @@ func (h finishedHash) appendSum(dst []byte) []byte {
 	return h.client.Sum(dst)
 }
 
-// clientSum returns the contents of the verify_data member of a client's
-// Finished message.
-func (h finishedHash) clientSum(masterSecret []byte) []byte {
+// clientSumInto writes the contents of the verify_data member of a client's
+// Finished message into dst (len == finishedVerifyLength), avoiding heap allocs.
+func (h finishedHash) clientSumInto(dst, masterSecret []byte) []byte {
 	sumBuf := digest64Pool.Get().(*[64]byte)
 	sum := h.appendSum(sumBuf[:0])
 	var out []byte
 	if h.hash != 0 {
-		out = tls12.PRFByHash(h.hash, masterSecret, clientFinishedLabel, sum, finishedVerifyLength)
+		out = tls12.PRFByHashInto(h.hash, dst[:finishedVerifyLength], masterSecret, clientFinishedLabel, sum)
 	} else {
 		out = h.prf(masterSecret, clientFinishedLabel, sum, finishedVerifyLength)
+		copy(dst[:finishedVerifyLength], out)
+		out = dst[:finishedVerifyLength]
+	}
+	digest64Pool.Put(sumBuf)
+	return out
+}
+
+// clientSum returns the contents of the verify_data member of a client's
+// Finished message.
+func (h finishedHash) clientSum(masterSecret []byte) []byte {
+	var buf [finishedVerifyLength]byte
+	out := make([]byte, finishedVerifyLength)
+	copy(out, h.clientSumInto(buf[:], masterSecret))
+	return out
+}
+
+// serverSumInto writes the contents of the verify_data member of a server's
+// Finished message into dst (len == finishedVerifyLength), avoiding heap allocs.
+func (h finishedHash) serverSumInto(dst, masterSecret []byte) []byte {
+	sumBuf := digest64Pool.Get().(*[64]byte)
+	sum := h.appendSum(sumBuf[:0])
+	var out []byte
+	if h.hash != 0 {
+		out = tls12.PRFByHashInto(h.hash, dst[:finishedVerifyLength], masterSecret, serverFinishedLabel, sum)
+	} else {
+		out = h.prf(masterSecret, serverFinishedLabel, sum, finishedVerifyLength)
+		copy(dst[:finishedVerifyLength], out)
+		out = dst[:finishedVerifyLength]
 	}
 	digest64Pool.Put(sumBuf)
 	return out
@@ -279,15 +307,9 @@ func (h finishedHash) clientSum(masterSecret []byte) []byte {
 // serverSum returns the contents of the verify_data member of a server's
 // Finished message.
 func (h finishedHash) serverSum(masterSecret []byte) []byte {
-	sumBuf := digest64Pool.Get().(*[64]byte)
-	sum := h.appendSum(sumBuf[:0])
-	var out []byte
-	if h.hash != 0 {
-		out = tls12.PRFByHash(h.hash, masterSecret, serverFinishedLabel, sum, finishedVerifyLength)
-	} else {
-		out = h.prf(masterSecret, serverFinishedLabel, sum, finishedVerifyLength)
-	}
-	digest64Pool.Put(sumBuf)
+	var buf [finishedVerifyLength]byte
+	out := make([]byte, finishedVerifyLength)
+	copy(out, h.serverSumInto(buf[:], masterSecret))
 	return out
 }
 

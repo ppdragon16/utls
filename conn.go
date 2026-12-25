@@ -1304,9 +1304,8 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 	}
 
 	bufSize := 2048
-	switch msg.(type) {
-	case *certificateMsg, *certificateMsgTLS13, *utlsCompressedCertificateMsg:
-		bufSize = maxHandshake
+	if sm, ok := msg.(interface{ marshaledSize() int }); ok {
+		bufSize = max(sm.marshaledSize(), 256)
 	}
 	buf := getBuf(bufSize)
 	defer putBuf(buf)

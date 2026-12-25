@@ -22,6 +22,10 @@ type utlsCompressedCertificateMsg struct {
 	compressedCertificateMessage []byte
 }
 
+func (m *utlsCompressedCertificateMsg) marshaledSize() int {
+	return 12 + len(m.compressedCertificateMessage)
+}
+
 func (m *utlsCompressedCertificateMsg) marshal() ([]byte, error) {
 	if m.raw != nil {
 		return m.raw, nil

@@ -1534,6 +1534,14 @@ type certificateMsg struct {
 	certificates [][]byte
 }
 
+func (m *certificateMsg) marshaledSize() int {
+	size := 7 // 1B type + 3B msg len + 3B cert list len
+	for _, slice := range m.certificates {
+		size += 3 + len(slice)
+	}
+	return size
+}
+
 func (m *certificateMsg) marshalTo(b *cryptobyte.Builder) error {
 	b.AddUint8(typeCertificate)
 	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
@@ -1597,6 +1605,23 @@ type certificateMsgTLS13 struct {
 	certificate  Certificate
 	ocspStapling bool
 	scts         bool
+}
+
+func (m *certificateMsgTLS13) marshaledSize() int {
+	size := 8 // 1B type + 3B msg len + 1B context len + 3B cert list len
+	for _, slice := range m.certificate.Certificate {
+		size += 3 + len(slice) + 2 // cert len + cert + 2B extensions len
+	}
+	if m.ocspStapling && len(m.certificate.OCSPStaple) > 0 {
+		size += 9 + len(m.certificate.OCSPStaple)
+	}
+	if m.scts && len(m.certificate.SignedCertificateTimestamps) > 0 {
+		size += 6
+		for _, sct := range m.certificate.SignedCertificateTimestamps {
+			size += 2 + len(sct)
+		}
+	}
+	return size + 16
 }
 
 func (m *certificateMsgTLS13) originalBytes() []byte {

@@ -357,16 +357,21 @@ func ExpandTLS13TrafficKeys(h crypto.Hash, secret, keyOut, ivOut []byte) {
 	putState(st, kind)
 }
 
+// ExpandTLS13LabelInto implements RFC 8446 Section 7.1 HKDF-Expand-Label
+// writing len(dst) bytes directly into dst with 0 heap allocations.
+func ExpandTLS13LabelInto(h crypto.Hash, dst, secret []byte, label string, context []byte) []byte {
+	kind := hashKindForHash(h)
+	st := getState(kind)
+	info := buildTLS13Label(st, label, context, len(dst))
+	st.expandInto(kind, secret, info, dst)
+	putState(st, kind)
+	return dst
+}
+
 // ExpandTLS13Label implements RFC 8446 Section 7.1 HKDF-Expand-Label using a
 // single pooled hkdfState (0 temporary allocations).
 func ExpandTLS13Label(h crypto.Hash, secret []byte, label string, context []byte, length int) []byte {
-	kind := hashKindForHash(h)
-	st := getState(kind)
-	info := buildTLS13Label(st, label, context, length)
-	out := make([]byte, length)
-	st.expandInto(kind, secret, info, out)
-	putState(st, kind)
-	return out
+	return ExpandTLS13LabelInto(h, make([]byte, length), secret, label, context)
 }
 
 // ExpandTLS13LabelFromTranscriptInto computes HKDF-Expand-Label(secret, label,

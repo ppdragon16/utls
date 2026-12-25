@@ -186,6 +186,19 @@ var rsaSignatureSchemes = []struct {
 	{PKCS1WithSHA1, 15 + crypto.SHA1.Size() + 11, VersionTLS12},
 }
 
+var (
+	ecdsaSigAlgsLegacy = []SignatureScheme{
+		ECDSAWithP256AndSHA256,
+		ECDSAWithP384AndSHA384,
+		ECDSAWithP521AndSHA512,
+		ECDSAWithSHA1,
+	}
+	ecdsaSigAlgsP256 = []SignatureScheme{ECDSAWithP256AndSHA256}
+	ecdsaSigAlgsP384 = []SignatureScheme{ECDSAWithP384AndSHA384}
+	ecdsaSigAlgsP521 = []SignatureScheme{ECDSAWithP521AndSHA512}
+	ed25519SigAlgs   = []SignatureScheme{Ed25519}
+)
+
 // signatureSchemesForCertificate returns the list of supported SignatureSchemes
 // for a given certificate, based on the public key and the protocol version,
 // and optionally filtered by its explicit SupportedSignatureAlgorithms.
@@ -193,6 +206,10 @@ var rsaSignatureSchemes = []struct {
 // This function must be kept in sync with supportedSignatureAlgorithms.
 // FIPS filtering is applied in the caller, selectSignatureScheme.
 func signatureSchemesForCertificate(version uint16, cert *Certificate) []SignatureScheme {
+	return signatureSchemesForCertificateInto(nil, version, cert)
+}
+
+func signatureSchemesForCertificateInto(dst []SignatureScheme, version uint16, cert *Certificate) []SignatureScheme {
 	priv, ok := cert.PrivateKey.(crypto.Signer)
 	if !ok {
 		return nil
@@ -204,40 +221,42 @@ func signatureSchemesForCertificate(version uint16, cert *Certificate) []Signatu
 		if version != VersionTLS13 {
 			// In TLS 1.2 and earlier, ECDSA algorithms are not
 			// constrained to a single curve.
-			sigAlgs = []SignatureScheme{
-				ECDSAWithP256AndSHA256,
-				ECDSAWithP384AndSHA384,
-				ECDSAWithP521AndSHA512,
-				ECDSAWithSHA1,
-			}
+			sigAlgs = ecdsaSigAlgsLegacy
 			break
 		}
 		switch pub.Curve {
 		case elliptic.P256():
-			sigAlgs = []SignatureScheme{ECDSAWithP256AndSHA256}
+			sigAlgs = ecdsaSigAlgsP256
 		case elliptic.P384():
-			sigAlgs = []SignatureScheme{ECDSAWithP384AndSHA384}
+			sigAlgs = ecdsaSigAlgsP384
 		case elliptic.P521():
-			sigAlgs = []SignatureScheme{ECDSAWithP521AndSHA512}
+			sigAlgs = ecdsaSigAlgsP521
 		default:
 			return nil
 		}
 	case *rsa.PublicKey:
 		size := pub.Size()
-		sigAlgs = make([]SignatureScheme, 0, len(rsaSignatureSchemes))
+		if dst != nil {
+			sigAlgs = dst[:0]
+		} else {
+			sigAlgs = make([]SignatureScheme, 0, len(rsaSignatureSchemes))
+		}
 		for _, candidate := range rsaSignatureSchemes {
 			if size >= candidate.minModulusBytes && version <= candidate.maxVersion {
 				sigAlgs = append(sigAlgs, candidate.scheme)
 			}
 		}
 	case ed25519.PublicKey:
-		sigAlgs = []SignatureScheme{Ed25519}
+		sigAlgs = ed25519SigAlgs
 	default:
 		return nil
 	}
 
 	if cert.SupportedSignatureAlgorithms != nil {
 		var filteredSigAlgs []SignatureScheme
+		if dst != nil {
+			filteredSigAlgs = dst[:0]
+		}
 		for _, sigAlg := range sigAlgs {
 			if isSupportedSignatureAlgorithm(sigAlg, cert.SupportedSignatureAlgorithms) {
 				filteredSigAlgs = append(filteredSigAlgs, sigAlg)
@@ -252,7 +271,8 @@ func signatureSchemesForCertificate(version uint16, cert *Certificate) []Signatu
 // that works with the selected certificate. It's only called for protocol
 // versions that support signature algorithms, so TLS 1.2 and 1.3.
 func selectSignatureScheme(vers uint16, c *Certificate, peerAlgs []SignatureScheme) (SignatureScheme, error) {
-	supportedAlgs := signatureSchemesForCertificate(vers, c)
+	var sigAlgBuf [8]SignatureScheme
+	supportedAlgs := signatureSchemesForCertificateInto(sigAlgBuf[:0], vers, c)
 	if len(supportedAlgs) == 0 {
 		return 0, unsupportedCertificateError(c)
 	}

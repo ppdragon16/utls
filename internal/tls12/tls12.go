@@ -28,15 +28,22 @@ func PRF(hash func() hash.Hash, secret []byte, label string, seed []byte, keyLen
 	return result
 }
 
+// PRFByHashInto writes the TLS 1.2 PRF output directly into dst (len(dst) bytes)
+// using a pooled hkdfState when h is SHA-256 or SHA-384 (0 heap allocations).
+func PRFByHashInto(h crypto.Hash, dst, secret []byte, label string, seed []byte) []byte {
+	if h != crypto.SHA256 && h != crypto.SHA384 {
+		out := PRF(h.New, secret, label, seed, len(dst))
+		copy(dst, out)
+		return dst
+	}
+	hkdf.TLS12PHashLabel(h, dst, secret, label, seed)
+	return dst
+}
+
 // PRFByHash implements the TLS 1.2 PRF using a pooled hkdfState when h is
 // SHA-256 or SHA-384, eliminating per-call hmac.New/hash and labelAndSeed allocations.
 func PRFByHash(h crypto.Hash, secret []byte, label string, seed []byte, keyLen int) []byte {
-	if h != crypto.SHA256 && h != crypto.SHA384 {
-		return PRF(h.New, secret, label, seed, keyLen)
-	}
-	result := make([]byte, keyLen)
-	hkdf.TLS12PHashLabel(h, result, secret, label, seed)
-	return result
+	return PRFByHashInto(h, make([]byte, keyLen), secret, label, seed)
 }
 
 // pHash implements the P_hash function, as defined in RFC 5246, Section 5.

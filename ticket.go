@@ -324,11 +324,24 @@ func (c *Conn) sessionState() *SessionState {
 // session ticket keys. It can be used as a [Config.WrapSession] implementation.
 func (c *Config) EncryptTicket(cs ConnectionState, ss *SessionState) ([]byte, error) {
 	ticketKeys := c.ticketKeys(nil)
-	stateBytes, err := ss.Bytes()
+	return c.encryptSessionState(ss, ticketKeys)
+}
+
+// encryptSessionState serializes ss into a pooled buffer, encrypts it, wipes
+// all plaintext secret bytes, and returns the original pooled buffer.
+func (c *Config) encryptSessionState(ss *SessionState, ticketKeys []ticketKey) ([]byte, error) {
+	stateBuf := getBuf(256)[:0]
+	stateBytes, err := ss.appendBytes(stateBuf)
 	if err != nil {
+		clear(stateBuf[:cap(stateBuf)])
+		putBuf(stateBuf)
 		return nil, err
 	}
-	return c.encryptTicket(stateBytes, ticketKeys)
+	encrypted, err := c.encryptTicket(stateBytes, ticketKeys)
+	clear(stateBytes)
+	clear(stateBuf[:cap(stateBuf)])
+	putBuf(stateBuf)
+	return encrypted, err
 }
 
 func (c *Config) encryptTicket(state []byte, ticketKeys []ticketKey) ([]byte, error) {

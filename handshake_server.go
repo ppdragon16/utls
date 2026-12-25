@@ -829,7 +829,8 @@ func (hs *serverHandshakeState) readFinished(out []byte) error {
 		return unexpectedMessageError(clientFinished, msg)
 	}
 
-	verify := hs.finishedHash.clientSum(hs.masterSecret)
+	var verifyBuf [finishedVerifyLength]byte
+	verify := hs.finishedHash.clientSumInto(verifyBuf[:], hs.masterSecret)
 	if len(verify) != len(clientFinished.verifyData) ||
 		subtle.ConstantTimeCompare(verify, clientFinished.verifyData) != 1 {
 		c.sendAlert(alertHandshakeFailure)
@@ -869,11 +870,8 @@ func (hs *serverHandshakeState) sendSessionTicket() error {
 			return err
 		}
 	} else {
-		stateBytes, err := state.Bytes()
-		if err != nil {
-			return err
-		}
-		m.ticket, err = c.config.encryptTicket(stateBytes, c.ticketKeys)
+		var err error
+		m.ticket, err = c.config.encryptSessionState(state, c.ticketKeys)
 		if err != nil {
 			return err
 		}
@@ -893,13 +891,13 @@ func (hs *serverHandshakeState) sendFinished(out []byte) error {
 		return err
 	}
 
-	finished := new(finishedMsg)
-	finished.verifyData = hs.finishedHash.serverSum(hs.masterSecret)
-	if _, err := hs.c.writeHandshakeRecord(finished, &hs.finishedHash); err != nil {
+	var verifyBuf [finishedVerifyLength]byte
+	verifyData := hs.finishedHash.serverSumInto(verifyBuf[:], hs.masterSecret)
+	if _, err := hs.c.writeFinishedRecord(verifyData, &hs.finishedHash); err != nil {
 		return err
 	}
 
-	copy(out, finished.verifyData)
+	copy(out, verifyData)
 
 	return nil
 }
