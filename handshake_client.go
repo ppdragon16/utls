@@ -535,8 +535,8 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	// Browser presets without a PreSharedKeyExtension (and with
 	// skipResumptionOnNilExtension enabled) cannot carry a TLS 1.3 PSK; skip
 	// EarlySecret/binderKey derivation and pskIdentities/pskBinders allocations.
-	if sc := c.utls.sessionController; sc != nil && sc.pskExtension == nil &&
-		sc.uconnRef != nil && sc.uconnRef.skipResumptionOnNilExtension {
+	if sc := c.utls.sessionController; sc != nil && !sc.shouldLoadSessionWriteBinders() &&
+		sc.pskExtension == nil && sc.uconnRef != nil && sc.uconnRef.skipResumptionOnNilExtension {
 		return nil, nil, nil, nil
 	}
 	// [UTLS SECTION END]

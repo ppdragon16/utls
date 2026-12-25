@@ -1445,7 +1445,7 @@ func (e *QUICTransportParametersExtension) Read(b []byte) (int, error) {
 		return 0, io.ErrShortBuffer
 	}
 
-	out := e.TransportParameters.appendMarshal(b[4:4])
+	out := e.TransportParameters.appendMarshal(b[4:4:len(b)])
 	if len(out) > 0xffff {
 		return 0, errors.New("utls: quic_transport_parameters extension length exceeds 65535")
 	}

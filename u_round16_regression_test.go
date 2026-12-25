@@ -1,13 +1,21 @@
 package tls
 
 import (
+	"bytes"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"hash"
 	"io"
+	"math/big"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/refraction-networking/utls/internal/quicvarint"
 	"golang.org/x/crypto/cryptobyte"
@@ -156,5 +164,112 @@ func TestFinishedHashGetPublicObjNilPrf(t *testing.T) {
 	pub := fh.getPublicObj()
 	if pub.Prf != nil {
 		t.Fatal("getPublicObj() wrapped nil fh.prf in non-nil closure")
+	}
+}
+
+func TestHelloGolangTLS13SessionResumption(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &Config{
+		MinVersion: VersionTLS13,
+		MaxVersion: VersionTLS13,
+		Certificates: []Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+	}
+	cache := NewLRUClientSessionCache(4)
+	cliCfg := &Config{
+		ServerName:         "localhost",
+		InsecureSkipVerify: true,
+		MinVersion:         VersionTLS13,
+		MaxVersion:         VersionTLS13,
+		ClientSessionCache: cache,
+	}
+
+	handshakeOnce := func() ConnectionState {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		srvErr := make(chan error, 1)
+		go func() {
+			sc := Server(c2, srvCfg)
+			if err := sc.Handshake(); err != nil {
+				srvErr <- err
+				return
+			}
+			// Send 1 byte so the client processes NewSessionTicket before closing.
+			_, err := sc.Write([]byte{1})
+			srvErr <- err
+		}()
+
+		uc := UClient(c1, cliCfg, HelloGolang)
+		if err := uc.Handshake(); err != nil {
+			t.Fatalf("client handshake failed: %v", err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(uc, b[:]); err != nil {
+			t.Fatalf("client read failed: %v", err)
+		}
+		if err := <-srvErr; err != nil {
+			t.Fatalf("server handshake/write failed: %v", err)
+		}
+		return uc.ConnectionState()
+	}
+
+	st1 := handshakeOnce()
+	if st1.Version != VersionTLS13 || st1.DidResume {
+		t.Fatalf("first handshake state: version=%x didResume=%v", st1.Version, st1.DidResume)
+	}
+	st2 := handshakeOnce()
+	if st2.Version != VersionTLS13 || !st2.DidResume {
+		t.Fatalf("second HelloGolang TLS 1.3 handshake failed to resume: version=%x didResume=%v", st2.Version, st2.DidResume)
+	}
+}
+
+type growingTransportParam struct {
+	calls int
+}
+
+func (*growingTransportParam) ID() uint64 { return 0x3f }
+func (g *growingTransportParam) Value() []byte {
+	g.calls++
+	if g.calls == 1 {
+		return []byte{1, 2}
+	}
+	return bytes.Repeat([]byte{0xaa}, 16)
+}
+
+func TestQUICTransportParametersExtensionReadRespectsSliceLenCap(t *testing.T) {
+	ext := &QUICTransportParametersExtension{
+		TransportParameters: TransportParameters{&growingTransportParam{}},
+	}
+	// First marshaledLen sees 2-byte value -> extLen = 4 + 1(id) + 1(len) + 2(val) = 8.
+	backing := bytes.Repeat([]byte{0x5a}, 64)
+	sub := backing[:8]
+	_, err := ext.Read(sub)
+	if !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("Read err = %v, want io.ErrShortBuffer", err)
+	}
+	for i := 8; i < len(backing); i++ {
+		if backing[i] != 0x5a {
+			t.Fatalf("Read overwrote caller backing slice past len(b) at index %d: got 0x%x, want 0x5a", i, backing[i])
+		}
 	}
 }
