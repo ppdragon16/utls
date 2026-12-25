@@ -802,7 +802,13 @@ func (c *UConn) echTranscriptMsg(outer *clientHelloMsg, echCtx *echClientContext
 	encodedInner := echCtx.encodedInner
 	if encodedInner == nil {
 		var outerExtsBuf [32]uint16
-		encodedInner, err = encodeInnerClientHelloReorderOuterExts(echCtx.innerHello, int(echCtx.config.MaxNameLength), c.extensionsListAppend(outerExtsBuf[:0]))
+		innerPool := getBuf(512)
+		defer func() {
+			clear(encodedInner)
+			clear(innerPool[:cap(innerPool)])
+			putBuf(innerPool)
+		}()
+		encodedInner, err = encodeInnerClientHelloReorderOuterExtsInto(innerPool[:0], echCtx.innerHello, int(echCtx.config.MaxNameLength), c.extensionsListAppend(outerExtsBuf[:0]))
 		if err != nil {
 			return err
 		}

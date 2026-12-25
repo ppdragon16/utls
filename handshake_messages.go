@@ -501,10 +501,10 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 	}
 
 	var cipherSuites cryptobyte.String
-	if !s.ReadUint16LengthPrefixed(&cipherSuites) {
+	if !s.ReadUint16LengthPrefixed(&cipherSuites) || len(cipherSuites)%2 != 0 {
 		return false
 	}
-	m.cipherSuites = []uint16{}
+	m.cipherSuites = make([]uint16, 0, len(cipherSuites)/2)
 	m.secureRenegotiationSupported = false
 	for !cipherSuites.Empty() {
 		var suite uint16
@@ -531,6 +531,9 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
+	if !extensions.Empty() {
+		m.extensions = make([]uint16, 0, 16)
+	}
 	var seenExts extSet
 	for !extensions.Empty() {
 		var extension uint16
@@ -586,9 +589,10 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		case extensionSupportedCurves:
 			// RFC 4492, sections 5.1.1 and RFC 8446, Section 4.2.7
 			var curves cryptobyte.String
-			if !extData.ReadUint16LengthPrefixed(&curves) || curves.Empty() {
+			if !extData.ReadUint16LengthPrefixed(&curves) || curves.Empty() || len(curves)%2 != 0 {
 				return false
 			}
+			m.supportedCurves = make([]CurveID, 0, len(curves)/2)
 			for !curves.Empty() {
 				var curve uint16
 				if !curves.ReadUint16(&curve) {
@@ -609,9 +613,10 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		case extensionSignatureAlgorithms:
 			// RFC 5246, Section 7.4.1.4.1
 			var sigAndAlgs cryptobyte.String
-			if !extData.ReadUint16LengthPrefixed(&sigAndAlgs) || sigAndAlgs.Empty() {
+			if !extData.ReadUint16LengthPrefixed(&sigAndAlgs) || sigAndAlgs.Empty() || len(sigAndAlgs)%2 != 0 {
 				return false
 			}
+			m.supportedSignatureAlgorithms = make([]SignatureScheme, 0, len(sigAndAlgs)/2)
 			for !sigAndAlgs.Empty() {
 				var sigAndAlg uint16
 				if !sigAndAlgs.ReadUint16(&sigAndAlg) {
@@ -623,9 +628,10 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		case extensionSignatureAlgorithmsCert:
 			// RFC 8446, Section 4.2.3
 			var sigAndAlgs cryptobyte.String
-			if !extData.ReadUint16LengthPrefixed(&sigAndAlgs) || sigAndAlgs.Empty() {
+			if !extData.ReadUint16LengthPrefixed(&sigAndAlgs) || sigAndAlgs.Empty() || len(sigAndAlgs)%2 != 0 {
 				return false
 			}
+			m.supportedSignatureAlgorithmsCert = make([]SignatureScheme, 0, len(sigAndAlgs)/2)
 			for !sigAndAlgs.Empty() {
 				var sigAndAlg uint16
 				if !sigAndAlgs.ReadUint16(&sigAndAlg) {
@@ -649,6 +655,7 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 			if !extData.ReadUint16LengthPrefixed(&protoList) || protoList.Empty() {
 				return false
 			}
+			m.alpnProtocols = make([]string, 0, 2)
 			for !protoList.Empty() {
 				var proto cryptobyte.String
 				if !protoList.ReadUint8LengthPrefixed(&proto) || proto.Empty() {
@@ -662,9 +669,10 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		case extensionSupportedVersions:
 			// RFC 8446, Section 4.2.1
 			var versList cryptobyte.String
-			if !extData.ReadUint8LengthPrefixed(&versList) || versList.Empty() {
+			if !extData.ReadUint8LengthPrefixed(&versList) || versList.Empty() || len(versList)%2 != 0 {
 				return false
 			}
+			m.supportedVersions = make([]uint16, 0, len(versList)/2)
 			for !versList.Empty() {
 				var vers uint16
 				if !versList.ReadUint16(&vers) {
@@ -683,6 +691,9 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 			var clientShares cryptobyte.String
 			if !extData.ReadUint16LengthPrefixed(&clientShares) {
 				return false
+			}
+			if !clientShares.Empty() {
+				m.keyShares = make([]keyShare, 0, 2)
 			}
 			for !clientShares.Empty() {
 				var ks keyShare
@@ -819,6 +830,20 @@ type serverHelloMsg struct {
 	// [uTLS]
 	nextProtoNeg bool
 	nextProtos   []string
+}
+
+func (m *serverHelloMsg) marshaledSize() int {
+	n := 4 + 2 + 32 + 1 + len(m.sessionId) + 2 + 1 + 2 + 64 +
+		len(m.secureRenegotiation) + len(m.alpnProtocol) +
+		len(m.serverShare.data) + len(m.cookie) + len(m.encryptedClientHello) +
+		len(m.supportedPoints)
+	for _, sct := range m.scts {
+		n += 2 + len(sct)
+	}
+	for _, p := range m.nextProtos {
+		n += 1 + len(p)
+	}
+	return n
 }
 
 func (m *serverHelloMsg) marshalTo(b *cryptobyte.Builder) error {
@@ -1101,6 +1126,10 @@ type encryptedExtensionsMsg struct {
 	utls utlsEncryptedExtensionsMsgExtraFields // [uTLS]
 }
 
+func (m *encryptedExtensionsMsg) marshaledSize() int {
+	return 4 + 2 + 24 + len(m.alpnProtocol) + len(m.quicTransportParameters) + len(m.echRetryConfigs)
+}
+
 func (m *encryptedExtensionsMsg) marshalTo(b *cryptobyte.Builder) error {
 	b.AddUint8(typeEncryptedExtensions)
 	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
@@ -1300,6 +1329,10 @@ type newSessionTicketMsgTLS13 struct {
 	nonce        []byte
 	label        []byte
 	maxEarlyData uint32
+}
+
+func (m *newSessionTicketMsgTLS13) marshaledSize() int {
+	return 4 + 8 + 1 + len(m.nonce) + 2 + len(m.label) + 2 + 8
 }
 
 func (m *newSessionTicketMsgTLS13) marshalTo(b *cryptobyte.Builder) error {
@@ -1775,6 +1808,10 @@ type serverKeyExchangeMsg struct {
 	key []byte
 }
 
+func (m *serverKeyExchangeMsg) marshaledSize() int {
+	return 4 + len(m.key)
+}
+
 func (m *serverKeyExchangeMsg) marshalTo(b *cryptobyte.Builder) error {
 	b.AddUint8(typeServerKeyExchange)
 	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
@@ -1857,6 +1894,10 @@ func (m *serverHelloDoneMsg) unmarshal(data []byte) bool {
 
 type clientKeyExchangeMsg struct {
 	ciphertext []byte
+}
+
+func (m *clientKeyExchangeMsg) marshaledSize() int {
+	return 4 + len(m.ciphertext)
 }
 
 func (m *clientKeyExchangeMsg) marshalTo(b *cryptobyte.Builder) error {
@@ -2048,6 +2089,10 @@ func (m *certificateVerifyMsg) originalBytes() []byte {
 	return m.original
 }
 
+func (m *certificateVerifyMsg) marshaledSize() int {
+	return 4 + 4 + len(m.signature)
+}
+
 func (m *certificateVerifyMsg) marshalTo(b *cryptobyte.Builder) error {
 	b.AddUint8(typeCertificateVerify)
 	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
@@ -2182,9 +2227,13 @@ func transcriptMsg(msg handshakeMessage, h transcriptHash) error {
 	}
 
 	bufSize := 2048
-	switch msg.(type) {
-	case *certificateMsg, *certificateMsgTLS13, *utlsCompressedCertificateMsg:
-		bufSize = maxHandshake
+	if sm, ok := msg.(interface{ marshaledSize() int }); ok {
+		bufSize = max(sm.marshaledSize(), 64)
+	} else {
+		switch msg.(type) {
+		case *certificateMsg, *certificateMsgTLS13, *utlsCompressedCertificateMsg:
+			bufSize = maxHandshake
+		}
 	}
 	buf := getBuf(bufSize)
 	defer putBuf(buf)

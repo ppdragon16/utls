@@ -856,22 +856,28 @@ func (hs *serverHandshakeState) sendSessionTicket() error {
 	c := hs.c
 	m := new(newSessionTicketMsg)
 
-	state := c.sessionState()
-	state.secret = hs.masterSecret
-	if hs.sessionState != nil {
-		// If this is re-wrapping an old key, then keep
-		// the original time it was created.
-		state.createdAt = hs.sessionState.createdAt
-	}
 	if c.config.WrapSession != nil {
+		state := c.sessionState()
+		state.secret = hs.masterSecret
+		if hs.sessionState != nil {
+			// If this is re-wrapping an old key, then keep
+			// the original time it was created.
+			state.createdAt = hs.sessionState.createdAt
+		}
 		var err error
 		m.ticket, err = c.config.WrapSession(c.connectionStateLocked(), state)
 		if err != nil {
 			return err
 		}
 	} else {
+		var state SessionState
+		c.fillSessionState(&state)
+		state.secret = hs.masterSecret
+		if hs.sessionState != nil {
+			state.createdAt = hs.sessionState.createdAt
+		}
 		var err error
-		m.ticket, err = c.config.encryptSessionState(state, c.ticketKeys)
+		m.ticket, err = c.config.encryptSessionState(&state, c.ticketKeys)
 		if err != nil {
 			c.sendAlert(alertInternalError)
 			return err

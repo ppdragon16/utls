@@ -302,10 +302,9 @@ func ParseSessionState(data []byte) (*SessionState, error) {
 	return ss, nil
 }
 
-// sessionState returns a partially filled-out [SessionState] with information
-// from the current connection.
-func (c *Conn) sessionState() *SessionState {
-	return &SessionState{
+// fillSessionState populates ss with information from the current connection.
+func (c *Conn) fillSessionState(ss *SessionState) {
+	*ss = SessionState{
 		version:           c.vers,
 		cipherSuite:       c.cipherSuite,
 		createdAt:         uint64(c.config.time().Unix()),
@@ -318,6 +317,14 @@ func (c *Conn) sessionState() *SessionState {
 		extMasterSecret:   c.extMasterSecret,
 		verifiedChains:    c.verifiedChains,
 	}
+}
+
+// sessionState returns a partially filled-out [SessionState] with information
+// from the current connection.
+func (c *Conn) sessionState() *SessionState {
+	ss := new(SessionState)
+	c.fillSessionState(ss)
+	return ss
 }
 
 // EncryptTicket encrypts a ticket with the [Config]'s configured (or default)

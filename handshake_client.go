@@ -271,8 +271,22 @@ type echClientContext struct {
 	aeadID          uint16
 	echRejected     bool
 	retryConfigs    []byte
-	outerECHPayload []byte
-	encodedInner    []byte
+	outerECHPayload  []byte
+	encodedInner     []byte
+	encodedInnerPool []byte
+}
+
+func (ech *echClientContext) releaseEncodedInner() {
+	if ech == nil {
+		return
+	}
+	clear(ech.encodedInner)
+	ech.encodedInner = nil
+	if ech.encodedInnerPool != nil {
+		clear(ech.encodedInnerPool[:cap(ech.encodedInnerPool)])
+		putBuf(ech.encodedInnerPool)
+		ech.encodedInnerPool = nil
+	}
 }
 
 func (c *Conn) clientHandshake(ctx context.Context) (err error) {

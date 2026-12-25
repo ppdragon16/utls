@@ -54,8 +54,9 @@ type serverHandshakeStateTLS13 struct {
 	cert           *Certificate
 	sigAlg         SignatureScheme
 	earlySecret    *tls13.EarlySecret
-	sharedKey      []byte
-	masterSecret   *tls13.MasterSecret
+	sharedKey         []byte
+	sharedKeyBuf      [64]byte
+	masterSecret      *tls13.MasterSecret
 	trafficSecret  []byte // client_application_traffic_secret_0
 	transcript        hash.Hash
 	clientFinished    []byte
@@ -66,6 +67,7 @@ type serverHandshakeStateTLS13 struct {
 func (hs *serverHandshakeStateTLS13) handshake() error {
 	c := hs.c
 	defer func() {
+		clear(hs.sharedKeyBuf[:])
 		if hs.transcript != nil {
 			PooledHashPut(hs.transcript)
 		}
@@ -306,7 +308,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 		// X25519MLKEM768, the shared secret is the concatenation of the ML-KEM
 		// shared secret and the X25519 shared secret. The shared secret is 64
 		// bytes (32 bytes for each part)."
-		combinedSecret := make([]byte, len(mlkemSharedSecret)+len(hs.sharedKey))
+		combinedSecret := hs.sharedKeyBuf[:len(mlkemSharedSecret)+len(hs.sharedKey)]
 		copy(combinedSecret, mlkemSharedSecret)
 		copy(combinedSecret[len(mlkemSharedSecret):], hs.sharedKey)
 		hs.sharedKey = combinedSecret
@@ -1079,19 +1081,24 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
 
 	m := new(newSessionTicketMsgTLS13)
 
-	state := c.sessionState()
-	state.secret = psk
-	state.EarlyData = earlyData
-	state.Extra = extra
 	if c.config.WrapSession != nil {
+		state := c.sessionState()
+		state.secret = psk
+		state.EarlyData = earlyData
+		state.Extra = extra
 		var err error
 		m.label, err = c.config.WrapSession(c.connectionStateLocked(), state)
 		if err != nil {
 			return err
 		}
 	} else {
+		var state SessionState
+		c.fillSessionState(&state)
+		state.secret = psk
+		state.EarlyData = earlyData
+		state.Extra = extra
 		var err error
-		m.label, err = c.config.encryptSessionState(state, c.ticketKeys)
+		m.label, err = c.config.encryptSessionState(&state, c.ticketKeys)
 		if err != nil {
 			c.sendAlert(alertInternalError)
 			return err

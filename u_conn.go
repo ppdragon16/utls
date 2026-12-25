@@ -483,7 +483,7 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
 	if c.echCtx != nil {
-		clear(c.echCtx.encodedInner)
+		c.echCtx.releaseEncodedInner()
 		c.echCtx = nil
 	}
 
@@ -732,12 +732,16 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
 	}
 
 	var outerExtsBuf [32]uint16
-	encodedInner, err := encodeInnerClientHelloReorderOuterExts(inner, int(ech.config.MaxNameLength), uconn.extensionsListAppend(outerExtsBuf[:0]))
+	innerPool := getBuf(512)
+	encodedInner, err := encodeInnerClientHelloReorderOuterExtsInto(innerPool[:0], inner, int(ech.config.MaxNameLength), uconn.extensionsListAppend(outerExtsBuf[:0]))
 	if err != nil {
+		clear(innerPool[:cap(innerPool)])
+		putBuf(innerPool)
 		return err
 	}
-	clear(ech.encodedInner)
+	ech.releaseEncodedInner()
 	ech.encodedInner = encodedInner
+	ech.encodedInnerPool = innerPool
 
 	encryptedLen := len(encodedInner) + 16
 	payloadPlaceholder := hkdf.GetBufOrMake(encryptedLen)

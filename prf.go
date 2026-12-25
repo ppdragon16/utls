@@ -325,7 +325,8 @@ func (h finishedHash) hashForClientCertificate(sigType uint8, hashAlg crypto.Has
 	}
 
 	if h.version >= VersionTLS12 {
-		hash := hashAlg.New()
+		hash := PooledHashNew(hashAlg)
+		defer PooledHashPut(hash)
 		hash.Write(h.buffer)
 		return hash.Sum(nil)
 	}

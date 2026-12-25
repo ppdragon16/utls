@@ -131,6 +131,32 @@ func md5SHA1Hash(slices [][]byte) []byte {
 // using the given hash function (for TLS 1.2) or using a default based on
 // the sigType (for earlier TLS versions). For Ed25519 signatures, which don't
 // do pre-hashing, it returns the concatenation of the slices.
+// hashForServerKeyExchangeInto hashes clientRandom, serverRandom, and params
+// using a caller-supplied digest buffer to avoid variadic slice and digest heap
+// allocations on the TLS 1.2 ECDHE handshake path.
+func hashForServerKeyExchangeInto(dst []byte, sigType uint8, hashFunc crypto.Hash, version uint16, clientRandom, serverRandom, params []byte) []byte {
+	if sigType == signatureEd25519 {
+		signed := make([]byte, 0, len(clientRandom)+len(serverRandom)+len(params))
+		signed = append(signed, clientRandom...)
+		signed = append(signed, serverRandom...)
+		signed = append(signed, params...)
+		return signed
+	}
+	if version >= VersionTLS12 {
+		h := PooledHashNew(hashFunc)
+		defer PooledHashPut(h)
+		h.Write(clientRandom)
+		h.Write(serverRandom)
+		h.Write(params)
+		return h.Sum(dst[:0])
+	}
+	slices := [3][]byte{clientRandom, serverRandom, params}
+	if sigType == signatureECDSA {
+		return sha1Hash(slices[:])
+	}
+	return md5SHA1Hash(slices[:])
+}
+
 func hashForServerKeyExchange(sigType uint8, hashFunc crypto.Hash, version uint16, slices ...[]byte) []byte {
 	if sigType == signatureEd25519 {
 		var signed []byte
@@ -228,7 +254,8 @@ func (ka *ecdheKeyAgreement) generateServerKeyExchange(config *Config, cert *Cer
 		return nil, errors.New("tls: certificate cannot be used with the selected cipher suite")
 	}
 
-	signed := hashForServerKeyExchange(sigType, sigHash, ka.version, clientHello.random, hello.random, serverECDHEParams)
+	var digestBuf [64]byte
+	signed := hashForServerKeyExchangeInto(digestBuf[:0], sigType, sigHash, ka.version, clientHello.random, hello.random, serverECDHEParams)
 
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
@@ -354,7 +381,8 @@ func (ka *ecdheKeyAgreement) processServerKeyExchange(config *Config, clientHell
 	}
 	sig = sig[2:]
 
-	signed := hashForServerKeyExchange(sigType, sigHash, ka.version, clientHello.random, serverHello.random, serverECDHEParams)
+	var digestBuf [64]byte
+	signed := hashForServerKeyExchangeInto(digestBuf[:0], sigType, sigHash, ka.version, clientHello.random, serverHello.random, serverECDHEParams)
 	if err := verifyHandshakeSignature(sigType, cert.PublicKey, sigHash, signed, sig); err != nil {
 		return errors.New("tls: invalid signature by the server certificate: " + err.Error())
 	}
