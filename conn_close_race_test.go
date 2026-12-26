@@ -444,3 +444,122 @@ func TestCloseRealReadHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseRacesTLS13HandshakeAndRead(t *testing.T) {
+	t.Run("close_races_tls13_handshake", func(t *testing.T) {
+		serverCfg := testConfig.Clone()
+		serverCfg.MinVersion = VersionTLS13
+		serverCfg.MaxVersion = VersionTLS13
+		clientCfg := &Config{
+			InsecureSkipVerify: true,
+			MinVersion:         VersionTLS13,
+			MaxVersion:         VersionTLS13,
+		}
+
+		for i := range 32 {
+			c1, c2 := net.Pipe()
+			srv := Server(c2, serverCfg)
+			cli := Client(c1, clientCfg)
+
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				_ = srv.Handshake()
+			}()
+			go func() {
+				defer wg.Done()
+				_ = cli.Handshake()
+			}()
+			go func() {
+				defer wg.Done()
+				// Close at varying points during the handshake to exercise the
+				// window where Handshake() holds c.in (and not c.out) while
+				// installing TLS 1.3 handshake/app traffic secrets.
+				if i%2 == 0 {
+					_ = srv.Close()
+					_ = cli.Close()
+				} else {
+					_ = cli.Close()
+					_ = srv.Close()
+				}
+			}()
+			wg.Wait()
+		}
+	})
+
+	t.Run("close_races_finishing_read_sends_close_notify", func(t *testing.T) {
+		serverCfg := testConfig.Clone()
+		serverCfg.MinVersion = VersionTLS13
+		serverCfg.MaxVersion = VersionTLS13
+		clientCfg := &Config{
+			InsecureSkipVerify: true,
+			MinVersion:         VersionTLS13,
+			MaxVersion:         VersionTLS13,
+		}
+
+		for i := range 32 {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			srvErr := make(chan error, 1)
+			go func() {
+				raw, err := ln.Accept()
+				if err != nil {
+					srvErr <- err
+					return
+				}
+				srv := Server(raw, serverCfg)
+				if err := srv.Handshake(); err != nil {
+					_ = srv.Close()
+					srvErr <- err
+					return
+				}
+				if _, err := srv.Write([]byte("ping")); err != nil {
+					_ = srv.Close()
+					srvErr <- err
+					return
+				}
+				// Drain until client sends close_notify (EOF) or closes.
+				var buf [16]byte
+				_, _ = srv.Read(buf[:])
+				_ = srv.Close()
+				srvErr <- nil
+			}()
+
+			raw, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				_ = ln.Close()
+				t.Fatalf("dial: %v", err)
+			}
+			cli := Client(raw, clientCfg)
+			if err := cli.Handshake(); err != nil {
+				_ = cli.Close()
+				_ = ln.Close()
+				t.Fatalf("iteration %d: client handshake: %v", i, err)
+			}
+
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				var buf [16]byte
+				_, _ = cli.Read(buf[:])
+			}()
+
+			// Race Close() against Read() finishing and calling unlockRead().
+			if err := cli.Close(); err != nil {
+				<-readDone
+				<-srvErr
+				_ = ln.Close()
+				t.Fatalf("iteration %d: Close returned unexpected error: %v", i, err)
+			}
+			<-readDone
+			if err := <-srvErr; err != nil {
+				_ = ln.Close()
+				t.Fatalf("iteration %d: server error: %v", i, err)
+			}
+			_ = ln.Close()
+		}
+	})
+}

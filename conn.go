@@ -1734,39 +1734,42 @@ func (c *Conn) recycleReadBuffersLocked() {
 	}
 }
 
-// tryRecycleReadBuffers attempts a single non-blocking TryLock on c.in and
-// c.out to recycle pooled buffers, return xorNonceAEAD wrappers, and wipe
-// traffic/resumption secrets once the connection is closed.
+// tryRecycleReadBuffers attempts a single non-blocking TryLock on c.in (and
+// nested c.out) to recycle pooled buffers, return xorNonceAEAD wrappers, and
+// wipe traffic/resumption secrets once the connection is closed.
+//
+// Nesting c.out.TryLock() under c.in.TryLock() preserves the c.in -> c.out lock
+// order and prevents racing with an in-flight Handshake(), which holds c.in
+// (and not c.out) while mutating c.out.cipher and c.out.trafficSecret; when
+// Handshake/Read exits, its deferred unlockRead() runs tryRecycleReadBuffers.
 func (c *Conn) tryRecycleReadBuffers() {
-	closed := c.closed.Load()
-	if c.in.TryLock() {
-		c.recycleReadBuffersLocked()
-		if closed {
-			if c.in.err == nil {
-				c.in.err = net.ErrClosed
-			}
-			c.in.recycleCipherLocked()
-			if c.resumptionSecret != nil {
-				clear(c.resumptionSecret)
-				c.resumptionSecret = nil
-			}
-		}
-		c.in.Unlock()
+	if !c.in.TryLock() {
+		return
 	}
-	if c.out.TryLock() {
-		if c.sendBuf != nil {
-			putBuf(c.sendBuf)
-			c.sendBuf = nil
+	c.recycleReadBuffersLocked()
+	if c.closed.Load() {
+		if c.in.err == nil {
+			c.in.err = net.ErrClosed
 		}
-		c.buffering = false
-		if closed {
+		c.in.recycleCipherLocked()
+		if c.resumptionSecret != nil {
+			clear(c.resumptionSecret)
+			c.resumptionSecret = nil
+		}
+		if c.out.TryLock() {
+			if c.sendBuf != nil {
+				putBuf(c.sendBuf)
+				c.sendBuf = nil
+			}
+			c.buffering = false
 			if c.out.err == nil {
 				c.out.err = net.ErrClosed
 			}
 			c.out.recycleCipherLocked()
+			c.out.Unlock()
 		}
-		c.out.Unlock()
 	}
+	c.in.Unlock()
 }
 
 // unlockRead releases c.in, recycling pooled buffers and ciphers immediately if
@@ -1791,20 +1794,17 @@ func (c *Conn) Close() error {
 			break
 		}
 	}
-	// Publish closure on the read-side cache line before c.conn.Close() and
-	// tryRecycleReadBuffers() so unlockRead() observes it without touching
-	// activeCall.
-	c.closed.Store(true)
 
-	// Recycle rawInput/hand without sleeping or spawning polling goroutines:
-	// try one non-blocking c.in.TryLock() after c.conn.Close(). If a Read or
-	// Handshake currently holds c.in, its deferred unlockRead() observes
-	// c.closed (set above) and recycles the buffers immediately as soon as
-	// c.conn.Close() wakes it. Registered after the activeCall CAS so only
-	// the winning Close call participates.
+	// Recycle rawInput/hand/ciphers without sleeping or spawning polling
+	// goroutines: try one non-blocking c.in.TryLock() after c.conn.Close(). If
+	// a Read or Handshake currently holds c.in, its deferred unlockRead()
+	// observes c.closed (published before c.conn.Close() wakes it) and recycles
+	// both halves immediately. Registered after the activeCall CAS so only the
+	// winning Close call participates.
 	defer c.tryRecycleReadBuffers()
 
 	if c.conn == nil {
+		c.closed.Store(true)
 		return nil
 	}
 	if x != 0 {
@@ -1814,6 +1814,7 @@ func (c *Conn) Close() error {
 		// being used to break the Write and/or clean up resources and
 		// avoid sending the alertCloseNotify, which may block
 		// waiting on handshakeMutex or the c.out mutex.
+		c.closed.Store(true)
 		return c.conn.Close()
 	}
 
@@ -1823,6 +1824,11 @@ func (c *Conn) Close() error {
 			alertErr = fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", err)
 		}
 	}
+
+	// Publish closure on the read-side cache line after closeNotify() (so a
+	// concurrently finishing Read cannot tear down c.out before closeNotify
+	// sends the alert) and before c.conn.Close() wakes any blocked Read.
+	c.closed.Store(true)
 
 	if err := c.conn.Close(); err != nil {
 		return err
