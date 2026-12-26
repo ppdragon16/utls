@@ -2933,6 +2933,9 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 	if len(p.CompressionMethods) > 0 {
 		if ownSlices {
 			hello.CompressionMethods = p.CompressionMethods
+		} else if len(p.CompressionMethods) == 1 {
+			hello.defaultBytes[0] = p.CompressionMethods[0]
+			hello.CompressionMethods = hello.defaultBytes[0:1:1]
 		} else {
 			hello.CompressionMethods = append([]byte(nil), p.CompressionMethods...)
 		}

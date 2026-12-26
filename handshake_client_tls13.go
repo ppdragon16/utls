@@ -15,6 +15,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	randv2 "math/rand/v2"
 	"slices"
 	"time"
 
@@ -414,7 +415,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// a group we advertised but did not send a key share for, and send a key
 	// share for it this time.
 	if curveID := hs.serverHello.selectedGroup; curveID != 0 {
-		if !slices.Contains(hello.supportedCurves, curveID) {
+		if isGREASEUint16(uint16(curveID)) || !slices.Contains(hello.supportedCurves, curveID) {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: server selected unsupported group")
 		}
@@ -547,11 +548,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 					// -2 instead of -1 is a lazy way to ensure that PSK is still a last extension
 					cookieIndex := 0
 					if n := len(hs.uconn.Extensions); n > 2 {
-						p, err := newPRNG()
-						if err != nil {
-							return err
-						}
-						cookieIndex = p.Intn(n - 2)
+						cookieIndex = randv2.IntN(n - 2)
 					}
 					hs.uconn.Extensions = append(hs.uconn.Extensions[:cookieIndex],
 						append([]TLSExtension{&CookieExtension{Cookie: hs.serverHello.cookie}},
@@ -669,7 +666,7 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: server did not send a key share")
 	}
-	if !slices.ContainsFunc(hs.hello.keyShares, func(ks keyShare) bool {
+	if isGREASEUint16(uint16(hs.serverHello.serverShare.group)) || !slices.ContainsFunc(hs.hello.keyShares, func(ks keyShare) bool {
 		return ks.group == hs.serverHello.serverShare.group
 	}) {
 		c.sendAlert(alertIllegalParameter)
@@ -761,11 +758,19 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		if mlkemKey == nil {
 			return c.sendAlert(alertInternalError)
 		}
-	} else if wantCurve, ok := curveForCurveID(hs.serverHello.serverShare.group); ok && (privKey == nil || privKey.Curve() != wantCurve) {
-		for _, k := range hs.keyShareKeys.extraEcdhe {
-			if k != nil && k.Curve() == wantCurve {
-				privKey = k
-				break
+	} else {
+		wantCurve, ok := curveForCurveID(hs.serverHello.serverShare.group)
+		if !ok {
+			c.sendAlert(alertIllegalParameter)
+			return errors.New("tls: server selected unsupported group")
+		}
+		if privKey == nil || privKey.Curve() != wantCurve {
+			privKey = nil
+			for _, k := range hs.keyShareKeys.extraEcdhe {
+				if k != nil && k.Curve() == wantCurve {
+					privKey = k
+					break
+				}
 			}
 		}
 	}

@@ -45,7 +45,11 @@ type clientHandshakeState struct {
 	uconn *UConn // [uTLS]
 }
 
-var testingOnlyForceClientHelloSignatureAlgorithms []SignatureScheme
+var (
+	testingOnlyForceClientHelloSignatureAlgorithms []SignatureScheme
+	defaultCompressionMethods                      = []uint8{compressionNone}
+	defaultSupportedPoints                         = []uint8{pointFormatUncompressed}
+)
 
 func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, error) {
 	config := c.config
@@ -75,16 +79,32 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 	maxVersion := c.effectiveMaxSupportedVersion(roleClient)
 
+	var (
+		compressionMethods []uint8
+		supportedCurves    []CurveID
+		supportedPoints    []uint8
+	)
+	if c.quic != nil {
+		// QUIC never exposes clientHelloMsg via UConn.HandshakeState.Hello, so
+		// read-only slices are safe to share without cloning per handshake.
+		compressionMethods = defaultCompressionMethods
+		supportedCurves = config.curvePreferencesReadOnly(maxVersion)
+		supportedPoints = defaultSupportedPoints
+	} else {
+		compressionMethods = []uint8{compressionNone}
+		supportedCurves = config.curvePreferences(maxVersion)
+		supportedPoints = []uint8{pointFormatUncompressed}
+	}
+
 	hello := &clientHelloMsg{
 		vers:                         maxVersion,
-		compressionMethods:           []uint8{compressionNone},
-		random:                       make([]byte, 32),
+		compressionMethods:           compressionMethods,
 		extendedMasterSecret:         true,
 		ocspStapling:                 true,
 		scts:                         true,
 		serverName:                   hostnameInSNI(serverName),
-		supportedCurves:              config.curvePreferences(maxVersion),
-		supportedPoints:              []uint8{pointFormatUncompressed},
+		supportedCurves:              supportedCurves,
+		supportedPoints:              supportedPoints,
 		secureRenegotiationSupported: true,
 		alpnProtocols:                config.NextProtos,
 		supportedVersions:            supportedVersions,
@@ -101,13 +121,18 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		hello.secureRenegotiation = c.clientFinished[:]
 	}
 
-	if !(len(hello.supportedVersions) == 1 && hello.supportedVersions[0] == VersionTLS13) {
+	tls13Only := len(hello.supportedVersions) == 1 && hello.supportedVersions[0] == VersionTLS13
+	if !tls13Only {
 		preferenceOrder := cipherSuitesPreferenceOrder
 		if !hasAESGCMHardwareSupport {
 			preferenceOrder = cipherSuitesPreferenceOrderNoAES
 		}
 		configCipherSuites := config.cipherSuites()
-		hello.cipherSuites = make([]uint16, 0, len(configCipherSuites))
+		capSuites := len(configCipherSuites)
+		if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
+			capSuites += len(defaultCipherSuitesTLS13)
+		}
+		hello.cipherSuites = make([]uint16, 0, capSuites)
 
 		for _, suiteId := range preferenceOrder {
 			suite := mutualCipherSuite(configCipherSuites, suiteId)
@@ -123,19 +148,21 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		}
 	}
 
-	_, err := io.ReadFull(config.rand(), hello.random)
-	if err != nil {
-		return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
-	}
-
 	// A random session ID is used to detect when the server accepted a ticket
 	// and is resuming a session (see RFC 5077). In TLS 1.3, it's always set as
 	// a compatibility measure (see RFC 8446, Section 4.1.2).
 	//
 	// The session ID is not set for QUIC connections (see RFC 9001, Section 8.4).
 	if c.quic == nil {
-		hello.sessionId = make([]byte, 32)
-		if _, err := io.ReadFull(config.rand(), hello.sessionId); err != nil {
+		randBuf := make([]byte, 64)
+		if _, err := io.ReadFull(config.rand(), randBuf); err != nil {
+			return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
+		}
+		hello.random = randBuf[:32:32]
+		hello.sessionId = randBuf[32:64:64]
+	} else {
+		hello.random = make([]byte, 32)
+		if _, err := io.ReadFull(config.rand(), hello.random); err != nil {
 			return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
 		}
 	}
@@ -148,13 +175,20 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 
 	var keyShareKeys *keySharePrivateKeys
+	var err error
 	if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
+		var tls13Suites []uint16
 		if fips140tls.Required() {
-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13FIPS...)
+			tls13Suites = defaultCipherSuitesTLS13FIPS
 		} else if hasAESGCMHardwareSupport {
-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
+			tls13Suites = defaultCipherSuitesTLS13
 		} else {
-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13NoAES...)
+			tls13Suites = defaultCipherSuitesTLS13NoAES
+		}
+		if tls13Only && c.quic != nil {
+			hello.cipherSuites = tls13Suites[:len(tls13Suites):len(tls13Suites)]
+		} else {
+			hello.cipherSuites = append(hello.cipherSuites, tls13Suites...)
 		}
 
 		if len(hello.supportedCurves) == 0 {
@@ -1273,10 +1307,9 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			}
 		} else {
 			opts := x509.VerifyOptions{
-				Roots:         c.config.RootCAs,
-				CurrentTime:   c.config.time(),
-				DNSName:       c.serverName,
-				Intermediates: x509.NewCertPool(),
+				Roots:       c.config.RootCAs,
+				CurrentTime: c.config.time(),
+				DNSName:     c.serverName,
 			}
 
 			// [UTLS SECTION START]
@@ -1288,8 +1321,11 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			// (c.serverName) before trusting RetryConfigList.
 			// [UTLS SECTION END]
 
-			for _, cert := range certs[1:] {
-				opts.Intermediates.AddCert(cert)
+			if len(certs) > 1 {
+				opts.Intermediates = x509.NewCertPool()
+				for _, cert := range certs[1:] {
+					opts.Intermediates.AddCert(cert)
+				}
 			}
 			chains, err := certs[0].Verify(opts)
 			if err != nil {
@@ -1309,7 +1345,6 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			Roots:       c.config.RootCAs,
 			CurrentTime: c.config.time(),
 			// DNSName:       c.serverName, // [uTLS]
-			Intermediates: x509.NewCertPool(),
 		}
 
 		if c.config.InsecureSkipTimeVerify {
@@ -1323,8 +1358,11 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 		}
 		// [UTLS SECTION END]
 
-		for _, cert := range certs[1:] {
-			opts.Intermediates.AddCert(cert)
+		if len(certs) > 1 {
+			opts.Intermediates = x509.NewCertPool()
+			for _, cert := range certs[1:] {
+				opts.Intermediates.AddCert(cert)
+			}
 		}
 		chains, err := certs[0].Verify(opts)
 		if err != nil {

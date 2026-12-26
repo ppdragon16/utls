@@ -641,3 +641,97 @@ func (c *countingWriteConn) Write(p []byte) (int, error) {
 	c.writes.Add(int32(len(p)))
 	return len(p), nil
 }
+
+func TestDrainVisionReadBuffersAndCloseRace(t *testing.T) {
+	// Sequential drain across both input and rawInput must copy all bytes in
+	// order, recycle rawInput immediately once drained, and report done=true.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	c := &Conn{conn: c1, config: &Config{}, isClient: true}
+	pb := &testPooled{}
+	c.rawInput = pb
+	c.hand = &testPooled{}
+	c.input.Reset([]byte("hello "))
+	_, _ = pb.Write([]byte("world"))
+
+	var out []byte
+	buf := make([]byte, 4)
+	for {
+		n, done, err := c.DrainVisionReadBuffers(buf)
+		if err != nil {
+			t.Fatalf("DrainVisionReadBuffers: %v", err)
+		}
+		out = append(out, buf[:n]...)
+		if done {
+			break
+		}
+	}
+	if string(out) != "hello world" {
+		t.Fatalf("drained %q, want %q", string(out), "hello world")
+	}
+	if !pb.wasRecycled() {
+		t.Fatal("DrainVisionReadBuffers did not reset rawInput once drained")
+	}
+	_ = c.Close()
+
+	// Concurrent DrainVisionReadBuffers + Close must never race or panic.
+	for i := 0; i < 64; i++ {
+		p1, p2 := net.Pipe()
+		rc := &Conn{conn: p1, config: &Config{}, isClient: true}
+		rpb := &testPooled{}
+		rc.rawInput = rpb
+		rc.hand = &testPooled{}
+		rc.input.Reset([]byte("abc"))
+		_, _ = rpb.Write([]byte("defghijklm"))
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			tmp := make([]byte, 4)
+			for {
+				_, done, err := rc.DrainVisionReadBuffers(tmp)
+				if done || err != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = rc.Close()
+		}()
+		wg.Wait()
+		_ = p2.Close()
+		if !rpb.wasRecycled() {
+			t.Fatalf("iter %d: rawInput was not recycled after DrainVisionReadBuffers + Close", i)
+		}
+	}
+}
+
+func TestCloseWriteAfterCloseDoesNotWritePlaintext(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	var written atomic.Int32
+	c := Client(&countingWriteConn{Conn: c1, writes: &written}, &Config{})
+	c.vers = VersionTLS13
+	c.isHandshakeComplete.Store(true)
+	c.out.cipher = xorNonceAEADPool.Get().(*xorNonceAEAD)
+	c.out.trafficSecret = make([]byte, 32)
+
+	// Simulate Close arriving while an in-flight Write holds activeCall (+2),
+	// so Close skips closeNotify and sets c.closed = true.
+	c.activeCall.Add(2)
+	_ = c.Close()
+	c.activeCall.Add(-2)
+
+	if err := c.CloseWrite(); err == nil {
+		t.Fatal("CloseWrite after Close succeeded, want error")
+	}
+	if n := written.Load(); n != 0 {
+		t.Fatalf("CloseWrite after Close wrote %d bytes, want 0", n)
+	}
+	if c.out.cipher != nil {
+		t.Fatal("CloseWrite unlockWrite did not recycle c.out.cipher")
+	}
+}

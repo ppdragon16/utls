@@ -221,6 +221,42 @@ func (c *Conn) VisionReadBuffers() (*bytes.Reader, BytesBuffer) {
 	return &c.input, c.rawInput
 }
 
+// DrainVisionReadBuffers safely drains buffered plaintext (c.input) and
+// unconsumed raw input (c.rawInput) into b under c.in.Lock(), resetting both
+// buffers and returning done=true once empty. Callers using this method never
+// retain raw pointers into Conn across Conn.Close().
+func (c *Conn) DrainVisionReadBuffers(b []byte) (n int, done bool, err error) {
+	c.in.Lock()
+	defer c.unlockRead()
+	if c.closed.Load() {
+		return 0, false, net.ErrClosed
+	}
+	if c.input.Len() > 0 {
+		_n, rerr := c.input.Read(b)
+		n += _n
+		if rerr != nil && rerr != io.EOF {
+			return n, false, rerr
+		}
+	}
+	if c.input.Len() == 0 {
+		c.input.Reset(nil)
+		if c.rawInput != nil && c.rawInput.Len() > 0 && n < len(b) {
+			_n, rerr := c.rawInput.Read(b[n:])
+			n += _n
+			if rerr != nil && rerr != io.EOF {
+				return n, false, rerr
+			}
+		}
+		if c.rawInput == nil || c.rawInput.Len() == 0 {
+			if c.rawInput != nil {
+				c.rawInput.Reset()
+			}
+			return n, true, nil
+		}
+	}
+	return n, false, nil
+}
+
 // A halfConn represents one direction of the record layer
 // connection, either sending or receiving.
 type halfConn struct {
@@ -512,6 +548,9 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 			}
 			if len(plaintext) > maxPlaintext+1 {
 				return nil, 0, alertRecordOverflow
+			}
+			if len(plaintext) == 0 {
+				return nil, 0, alertUnexpectedMessage
 			}
 			// Remove padding and find the ContentType scanning from the end.
 			for i := len(plaintext) - 1; i >= 0; i-- {
@@ -1717,10 +1756,17 @@ func (c *Conn) recycleOutLocked() {
 }
 
 // unlockWrite releases c.out, recycling write-side pooled state immediately if
-// Close ran while Write held c.out (so Close's c.out.TryLock missed).
+// Close ran while Write/CloseWrite held c.out (so Close's c.out.TryLock missed).
 func (c *Conn) unlockWrite() {
-	c.out.Unlock()
+	recycled := false
 	if c.activeCall.Load()&1 != 0 && c.closed.Load() && c.isHandshakeComplete.Load() {
+		c.recycleOutLocked()
+		recycled = true
+	}
+	c.out.Unlock()
+	// Dekker fallback in case Close published c.closed after our check above
+	// and its TryLock missed before c.out.Unlock().
+	if !recycled && c.activeCall.Load()&1 != 0 && c.closed.Load() && c.isHandshakeComplete.Load() {
 		if c.out.TryLock() {
 			if c.isHandshakeComplete.Load() {
 				c.recycleOutLocked()
@@ -1856,11 +1902,14 @@ func (c *Conn) CloseWrite() error {
 
 func (c *Conn) closeNotify() error {
 	c.out.Lock()
-	defer c.out.Unlock()
+	defer c.unlockWrite()
 
 	if !c.closeNotifySent {
-		if c.out.err != nil && c.out.cipher == nil {
-			return c.out.err
+		if c.closed.Load() || (c.out.err != nil && c.out.cipher == nil) {
+			if c.out.err != nil {
+				return c.out.err
+			}
+			return net.ErrClosed
 		}
 		// Set a Write Deadline to prevent possibly blocking forever.
 		c.SetWriteDeadline(time.Now().Add(time.Second * 5))
