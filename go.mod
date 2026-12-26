@@ -1,6 +1,6 @@
 module github.com/refraction-networking/utls
 
-go 1.26.11
+go 1.27.5
 
 retract (
 	v1.4.1 // #218
