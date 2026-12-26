@@ -101,24 +101,26 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		hello.secureRenegotiation = c.clientFinished[:]
 	}
 
-	preferenceOrder := cipherSuitesPreferenceOrder
-	if !hasAESGCMHardwareSupport {
-		preferenceOrder = cipherSuitesPreferenceOrderNoAES
-	}
-	configCipherSuites := config.cipherSuites()
-	hello.cipherSuites = make([]uint16, 0, len(configCipherSuites))
+	if !(len(hello.supportedVersions) == 1 && hello.supportedVersions[0] == VersionTLS13) {
+		preferenceOrder := cipherSuitesPreferenceOrder
+		if !hasAESGCMHardwareSupport {
+			preferenceOrder = cipherSuitesPreferenceOrderNoAES
+		}
+		configCipherSuites := config.cipherSuites()
+		hello.cipherSuites = make([]uint16, 0, len(configCipherSuites))
 
-	for _, suiteId := range preferenceOrder {
-		suite := mutualCipherSuite(configCipherSuites, suiteId)
-		if suite == nil {
-			continue
+		for _, suiteId := range preferenceOrder {
+			suite := mutualCipherSuite(configCipherSuites, suiteId)
+			if suite == nil {
+				continue
+			}
+			// Don't advertise TLS 1.2-only cipher suites unless
+			// we're attempting TLS 1.2.
+			if maxVersion < VersionTLS12 && suite.flags&suiteTLS12 != 0 {
+				continue
+			}
+			hello.cipherSuites = append(hello.cipherSuites, suiteId)
 		}
-		// Don't advertise TLS 1.2-only cipher suites unless
-		// we're attempting TLS 1.2.
-		if maxVersion < VersionTLS12 && suite.flags&suiteTLS12 != 0 {
-			continue
-		}
-		hello.cipherSuites = append(hello.cipherSuites, suiteId)
 	}
 
 	_, err := io.ReadFull(config.rand(), hello.random)
@@ -147,10 +149,6 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 
 	var keyShareKeys *keySharePrivateKeys
 	if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
-		// Reset the list of ciphers when the client only supports TLS 1.3.
-		if len(hello.supportedVersions) == 1 {
-			hello.cipherSuites = nil
-		}
 		if fips140tls.Required() {
 			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13FIPS...)
 		} else if hasAESGCMHardwareSupport {
@@ -185,14 +183,18 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 			keyShareData := make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
 			copy(keyShareData, mlkemEncapsulationKey)
 			copy(keyShareData[mlkem.EncapsulationKeySize768:], x25519EphemeralKey)
-			hello.keyShares = []keyShare{
-				{group: X25519MLKEM768, data: keyShareData},
-			}
 			// If both X25519MLKEM768 and X25519 are supported, we send both key
 			// shares (as a fallback) and we reuse the same X25519 ephemeral
 			// key, as allowed by draft-ietf-tls-hybrid-design-09, Section 3.2.
 			if slices.Contains(hello.supportedCurves, X25519) {
-				hello.keyShares = append(hello.keyShares, keyShare{group: X25519, data: x25519EphemeralKey})
+				hello.keyShares = []keyShare{
+					{group: X25519MLKEM768, data: keyShareData},
+					{group: X25519, data: x25519EphemeralKey},
+				}
+			} else {
+				hello.keyShares = []keyShare{
+					{group: X25519MLKEM768, data: keyShareData},
+				}
 			}
 		} else {
 			if _, ok := curveForCurveID(curveID); !ok {
@@ -358,19 +360,21 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 
 	c.serverName = hello.serverName
 
-	if _, err := c.writeHandshakeRecord(hello, nil); err != nil {
+	var earlyTranscript hash.Hash
+	var earlySuite *cipherSuiteTLS13
+	if hello.earlyData {
+		earlySuite = cipherSuiteTLS13ByID(session.cipherSuite)
+		earlyTranscript = PooledHashNew(earlySuite.hash)
+		defer PooledHashPut(earlyTranscript)
+	}
+
+	if _, err := c.writeHandshakeRecord(hello, earlyTranscript); err != nil {
 		return err
 	}
 
-	if hello.earlyData {
-		suite := cipherSuiteTLS13ByID(session.cipherSuite)
-		transcript := PooledHashNew(suite.hash)
-		defer PooledHashPut(transcript)
-		if err := transcriptMsg(hello, transcript); err != nil {
-			return err
-		}
-		earlyTrafficSecret := earlySecret.ClientEarlyTrafficSecret(transcript)
-		c.quicSetWriteSecret(QUICEncryptionLevelEarly, suite.id, earlyTrafficSecret)
+	if earlyTranscript != nil {
+		earlyTrafficSecret := earlySecret.ClientEarlyTrafficSecret(earlyTranscript)
+		c.quicSetWriteSecret(QUICEncryptionLevelEarly, earlySuite.id, earlyTrafficSecret)
 	}
 
 	// serverHelloMsg is not included in the transcript
@@ -1486,9 +1490,10 @@ func computeAndUpdatePSK(m *clientHelloMsg, binderKey []byte, transcript hash.Ha
 	if m.original != nil {
 		fullMessage = m.original
 	} else {
-		buf := getBuf(1024)
+		buf := getBuf(max(m.marshaledSize(), 256))
 		defer putBuf(buf)
-		b := cryptobyte.NewBuilder(buf[:0])
+		b := cryptobyte.GetBuilder(buf[:0])
+		defer cryptobyte.PutBuilder(b)
 		if err := m.marshalTo(b); err != nil {
 			return err
 		}

@@ -100,7 +100,13 @@ func signedMessage(sigHash crypto.Hash, context []byte, transcript hash.Hash) []
 
 func signedMessageInto(dst []byte, sigHash crypto.Hash, context []byte, transcript hash.Hash) []byte {
 	if sigHash == directSigning {
-		b := make([]byte, 0, len(signaturePadding)+len(context)+transcript.Size())
+		need := len(signaturePadding) + len(context) + transcript.Size()
+		var b []byte
+		if cap(dst) >= need {
+			b = dst[:0]
+		} else {
+			b = make([]byte, 0, need)
+		}
 		b = append(b, signaturePadding...)
 		b = append(b, context...)
 		return transcript.Sum(b)

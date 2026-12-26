@@ -26,12 +26,12 @@ var builderPool = sync.Pool{
 // the value to a given Builder. See the documentation for BuilderContinuation
 // for details.
 type Builder struct {
-	err            error
-	result         []byte
-	fixedSize      bool
-	child          *Builder
-	offset         int
-	pendingLenLen  int
+	err               error
+	result            []byte
+	fixedSize         bool
+	child             *Builder
+	offset            int
+	pendingLenLen     int
 	pendingIsASN1     bool
 	inContinuation    *bool
 	inContinuationVal bool
@@ -45,6 +45,24 @@ func NewBuilder(buffer []byte) *Builder {
 	return &Builder{
 		result: buffer,
 	}
+}
+
+// GetBuilder returns a Builder from an internal pool that appends its output
+// to the given buffer. Callers must return it with PutBuilder when done and
+// must not use the Builder afterward.
+func GetBuilder(buffer []byte) *Builder {
+	b := builderPool.Get().(*Builder)
+	*b = Builder{result: buffer}
+	return b
+}
+
+// PutBuilder resets b and returns it to the internal pool.
+func PutBuilder(b *Builder) {
+	if b == nil {
+		return
+	}
+	*b = Builder{}
+	builderPool.Put(b)
 }
 
 // NewFixedBuilder creates a Builder that appends its output into the given
@@ -233,10 +251,7 @@ func (b *Builder) flushChild() {
 	child := b.child
 	b.child = nil
 	defer func() {
-		child.result = nil
-		child.err = nil
-		child.inContinuation = nil
-		child.inContinuationVal = false
+		*child = Builder{}
 		builderPool.Put(child)
 	}()
 

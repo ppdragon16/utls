@@ -566,3 +566,50 @@ func TestCloseRacesTLS13HandshakeAndRead(t *testing.T) {
 		}
 	})
 }
+
+// TestCloseWhileWriteInFlightRecyclesOutCipher verifies that when Close runs
+// concurrently with a blocked Write (so Close's c.out.TryLock misses), Write's
+// unlockWrite recycles c.out.cipher and wipes c.out.trafficSecret immediately
+// after releasing c.out.
+func TestCloseWhileWriteInFlightRecyclesOutCipher(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	c := Client(c1, &Config{})
+	c.vers = VersionTLS13
+	c.isHandshakeComplete.Store(true)
+	secret := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	c.out.cipher = xorNonceAEADPool.Get().(*xorNonceAEAD)
+	c.out.trafficSecret = secret
+
+	// Simulate an in-flight Write that holds activeCall (+2) and c.out.
+	c.activeCall.Add(2)
+	c.out.Lock()
+
+	if err := c.Close(); err != nil {
+		c.unlockWrite()
+		c.activeCall.Add(-2)
+		t.Fatalf("Close: %v", err)
+	}
+	// Close skipped c.out because Write still held it.
+	if c.out.cipher == nil {
+		c.unlockWrite()
+		c.activeCall.Add(-2)
+		t.Fatal("Close unexpectedly cleared c.out.cipher while c.out was held")
+	}
+
+	c.unlockWrite()
+	c.activeCall.Add(-2)
+
+	if c.out.cipher != nil {
+		t.Fatal("unlockWrite did not recycle c.out.cipher")
+	}
+	if c.out.trafficSecret != nil {
+		t.Fatal("unlockWrite did not clear c.out.trafficSecret")
+	}
+	for i, b := range secret {
+		if b != 0 {
+			t.Fatalf("secret[%d] = %d, want 0 (wiped)", i, b)
+		}
+	}
+}

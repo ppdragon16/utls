@@ -111,7 +111,8 @@ func (s *SessionState) Bytes() ([]byte, error) {
 }
 
 func (s *SessionState) appendBytes(dst []byte) ([]byte, error) {
-	b := cryptobyte.NewBuilder(dst)
+	b := cryptobyte.GetBuilder(dst)
+	defer cryptobyte.PutBuilder(b)
 	b.AddUint16(s.version)
 	if s.isClient {
 		b.AddUint8(2) // client

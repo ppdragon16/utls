@@ -298,12 +298,11 @@ func (hc *halfConn) recycleCipherLocked() {
 }
 
 func (hc *halfConn) setTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte, createCipher bool) {
-	// Recycle the old AEAD wrapper if it came from a pool.
-	if x, ok := hc.cipher.(*xorNonceAEAD); ok {
-		x.aead = nil
-		clear(x.nonceMask[:])
-		clear(x.nonceBuf[:])
-		xorNonceAEADPool.Put(x)
+	if createCipher {
+		// Recycle the old AEAD wrapper and wipe the superseded traffic secret.
+		// For QUIC (createCipher == false), pending QUICEvent entries may still
+		// alias the previous trafficSecret until NextEvent consumes them.
+		hc.recycleCipherLocked()
 	}
 	hc.trafficSecret = secret
 	hc.level = level
@@ -479,32 +478,6 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 			}
 		case cipher.Stream:
 			c.XORKeyStream(payload, payload)
-		case aead:
-			explicitNonceLen := c.explicitNonceLen()
-			if len(payload) < explicitNonceLen {
-				return nil, 0, alertBadRecordMAC
-			}
-			nonce := payload[:explicitNonceLen]
-			if len(nonce) == 0 {
-				nonce = hc.seq[:]
-			}
-			payload = payload[explicitNonceLen:]
-
-			var additionalData []byte
-			if hc.version == VersionTLS13 {
-				additionalData = record[:recordHeaderLen]
-			} else {
-				additionalData = append(hc.scratchBuf[:0], hc.seq[:]...)
-				additionalData = append(additionalData, record[:3]...)
-				n := len(payload) - c.Overhead()
-				additionalData = append(additionalData, byte(n>>8), byte(n))
-			}
-
-			var err error
-			plaintext, err = c.Open(payload[:0], nonce, payload, additionalData)
-			if err != nil {
-				return nil, 0, alertBadRecordMAC
-			}
 		case cbcMode:
 			blockSize := c.BlockSize()
 			var explicitNonceLen int
@@ -646,41 +619,6 @@ func (hc *halfConn) encrypt(record, payload []byte, rand io.Reader) ([]byte, err
 		record, dst = sliceForAppend(record, len(payload)+len(mac))
 		c.XORKeyStream(dst[:len(payload)], payload)
 		c.XORKeyStream(dst[len(payload):], mac)
-	case aead:
-		var explicitNonce []byte
-		if explicitNonceLen := c.explicitNonceLen(); explicitNonceLen > 0 {
-			record, explicitNonce = sliceForAppend(record, explicitNonceLen)
-			if explicitNonceLen < 16 {
-				copy(explicitNonce, hc.seq[:])
-			} else {
-				if _, err := io.ReadFull(rand, explicitNonce); err != nil {
-					return nil, err
-				}
-			}
-		}
-		nonce := explicitNonce
-		if len(nonce) == 0 {
-			nonce = hc.seq[:]
-		}
-
-		if hc.version == VersionTLS13 {
-			record = append(record, payload...)
-
-			// Encrypt the actual ContentType and replace the plaintext one.
-			record = append(record, record[0])
-			record[0] = byte(recordTypeApplicationData)
-
-			n := len(payload) + 1 + c.Overhead()
-			record[3] = byte(n >> 8)
-			record[4] = byte(n)
-
-			record = c.Seal(record[:recordHeaderLen],
-				nonce, record[recordHeaderLen:], record[:recordHeaderLen])
-		} else {
-			additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
-			additionalData = append(additionalData, record[:recordHeaderLen]...)
-			record = c.Seal(record, nonce, payload, additionalData)
-		}
 	case cbcMode:
 		blockSize := c.BlockSize()
 		var explicitNonce []byte
@@ -1319,7 +1257,8 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 	}
 	buf := getBuf(bufSize)
 	defer putBuf(buf)
-	b := cryptobyte.NewBuilder(buf[:0])
+	b := cryptobyte.GetBuilder(buf[:0])
+	defer cryptobyte.PutBuilder(b)
 	if err := msg.marshalTo(b); err != nil {
 		return 0, err
 	}
@@ -1458,12 +1397,20 @@ func (c *Conn) unmarshalHandshakeMessage(data []byte, transcript transcriptHash)
 		*encryptedExtensionsMsg,
 		*finishedMsg,
 		*certificateVerifyMsg,
+		*newSessionTicketMsgTLS13,
 		*serverKeyExchangeMsg,
 		*clientKeyExchangeMsg,
 		*keyUpdateMsg,
 		*helloRequestMsg,
 		*serverHelloDoneMsg,
 		*endOfEarlyDataMsg:
+	case *certificateMsgTLS13:
+		// Client certificate verification clones DER bytes via globalCertCache
+		// and clones OCSP/SCTs before the next readHandshake, except when a
+		// custom VerifyPeerCertificate callback may retain the raw slices.
+		if !c.isClient || (c.config != nil && c.config.VerifyPeerCertificate != nil) {
+			data = append([]byte(nil), data...)
+		}
 	default:
 		data = append([]byte(nil), data...)
 	}
@@ -1507,7 +1454,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 	}
 
 	c.out.Lock()
-	defer c.out.Unlock()
+	defer c.unlockWrite()
 
 	if err := c.out.err; err != nil {
 		return 0, err
@@ -1599,6 +1546,9 @@ func (c *Conn) handleRenegotiation() error {
 // handshake is complete. Up to TLS 1.2, it indicates the start of a renegotiation.
 func (c *Conn) handlePostHandshakeMessage() error {
 	if c.vers != VersionTLS13 {
+		if uc := c.owningUConn(); uc != nil {
+			return uc.handleRenegotiation()
+		}
 		return c.handleRenegotiation()
 	}
 
@@ -1708,14 +1658,6 @@ func (c *Conn) Read(b []byte) (int, error) {
 		readErr = c.readRecord() // will be io.EOF on closeNotify
 	}
 
-	// Return the idle rawInput backing buffer to the pool once both c.input
-	// (which slices rawInput's backing array) and c.rawInput are drained.
-	// The rawInput BytesBuffer object identity stays unchanged for XTLS Vision.
-	if c.input.Len() == 0 && c.rawInput.Len() == 0 {
-		c.input.Reset(nil)
-		c.rawInput.Reset()
-	}
-
 	return n, readErr
 }
 
@@ -1735,6 +1677,52 @@ func (c *Conn) recycleReadBuffersLocked() {
 	}
 }
 
+// recycleOutLocked releases sendBuf, returns the pooled write AEAD, and wipes
+// the write traffic secret. Caller must hold c.out.
+func (c *Conn) recycleOutLocked() {
+	if c.sendBuf != nil {
+		putBuf(c.sendBuf)
+		c.sendBuf = nil
+	}
+	c.buffering = false
+	if c.out.err == nil {
+		c.out.err = net.ErrClosed
+	}
+	c.out.recycleCipherLocked()
+}
+
+// unlockWrite releases c.out, recycling write-side pooled state immediately if
+// Close ran while Write held c.out (so Close's c.out.TryLock missed).
+func (c *Conn) unlockWrite() {
+	c.out.Unlock()
+	if c.activeCall.Load()&1 != 0 && c.closed.Load() && c.isHandshakeComplete.Load() {
+		if c.out.TryLock() {
+			if c.isHandshakeComplete.Load() {
+				c.recycleOutLocked()
+			}
+			c.out.Unlock()
+		}
+	}
+}
+
+// recycleClosedLocked recycles read/write pooled buffers and AEAD wrappers and
+// wipes secrets on a closed connection. Caller must hold c.in.
+func (c *Conn) recycleClosedLocked() {
+	c.recycleReadBuffersLocked()
+	if c.in.err == nil {
+		c.in.err = net.ErrClosed
+	}
+	c.in.recycleCipherLocked()
+	if c.resumptionSecret != nil {
+		clear(c.resumptionSecret)
+		c.resumptionSecret = nil
+	}
+	if c.out.TryLock() {
+		c.recycleOutLocked()
+		c.out.Unlock()
+	}
+}
+
 // tryRecycleReadBuffers attempts a single non-blocking TryLock on c.in (and
 // nested c.out) to recycle pooled buffers, return xorNonceAEAD wrappers, and
 // wipe traffic/resumption secrets once the connection is closed.
@@ -1747,37 +1735,28 @@ func (c *Conn) tryRecycleReadBuffers() {
 	if !c.in.TryLock() {
 		return
 	}
-	c.recycleReadBuffersLocked()
 	if c.closed.Load() {
-		if c.in.err == nil {
-			c.in.err = net.ErrClosed
-		}
-		c.in.recycleCipherLocked()
-		if c.resumptionSecret != nil {
-			clear(c.resumptionSecret)
-			c.resumptionSecret = nil
-		}
-		if c.out.TryLock() {
-			if c.sendBuf != nil {
-				putBuf(c.sendBuf)
-				c.sendBuf = nil
-			}
-			c.buffering = false
-			if c.out.err == nil {
-				c.out.err = net.ErrClosed
-			}
-			c.out.recycleCipherLocked()
-			c.out.Unlock()
-		}
+		c.recycleClosedLocked()
+	} else {
+		c.recycleReadBuffersLocked()
 	}
 	c.in.Unlock()
 }
 
-// unlockRead releases c.in, recycling pooled buffers and ciphers immediately if
-// Close ran while c.in was held.
+// unlockRead releases c.in, returning an idle rawInput backing buffer to the
+// pool (keeping the BytesBuffer identity unchanged for XTLS Vision) and
+// recycling all pooled buffers/ciphers immediately if Close ran while c.in
+// was held.
 func (c *Conn) unlockRead() {
+	closed := c.closed.Load()
+	if closed {
+		c.recycleClosedLocked()
+	} else if !c.buffersRecycled && c.input.Len() == 0 && c.rawInput != nil && c.rawInput.Len() == 0 {
+		c.input.Reset(nil)
+		c.rawInput.Reset()
+	}
 	c.in.Unlock()
-	if c.closed.Load() {
+	if !closed && c.closed.Load() {
 		c.tryRecycleReadBuffers()
 	}
 }
@@ -1963,21 +1942,41 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 	c.in.Lock()
 	defer c.unlockRead()
 
-	c.handshakeErr = c.handshakeFn(handshakeCtx)
+	uc := c.owningUConn()
+	if uc != nil {
+		defer uc.enterHandshake()()
+		if c.isClient {
+			c.handshakeErr = uc.BuildHandshakeState()
+		}
+	}
+	if c.handshakeErr == nil {
+		c.handshakeErr = c.handshakeFn(handshakeCtx)
+	}
+	if uc != nil {
+		uc.clearPostHandshakeState()
+	}
 	if c.handshakeErr == nil {
 		c.handshakes++
 		if c.hand != nil && c.hand.Len() == 0 {
 			c.hand.Reset()
 		}
-		if c.input.Len() == 0 && c.rawInput != nil && c.rawInput.Len() == 0 {
-			c.rawInput.Reset()
-		}
 	} else {
 		// If an error occurred during the handshake try to flush the
 		// alert that might be left in the buffer, and recycle any pooled
-		// read buffers so failed handshakes (e.g. DoT) do not leak them.
+		// read buffers and handshake ciphers/secrets so failed handshakes
+		// (e.g. DoT) do not leak them.
 		c.flush()
 		c.recycleReadBuffersLocked()
+		if c.quic == nil {
+			c.in.recycleCipherLocked()
+			if c.resumptionSecret != nil {
+				clear(c.resumptionSecret)
+				c.resumptionSecret = nil
+			}
+			c.out.Lock()
+			c.out.recycleCipherLocked()
+			c.out.Unlock()
+		}
 	}
 
 	if c.handshakeErr == nil && !c.isHandshakeComplete.Load() {

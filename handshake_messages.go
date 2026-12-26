@@ -426,6 +426,83 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 	return nil
 }
 
+func (m *clientHelloMsg) marshaledSize() int {
+	if m.original != nil {
+		return len(m.original)
+	}
+	size := 4 + 2 + 32 + 1 + len(m.sessionId) + 2 + 2*len(m.cipherSuites) + 1 + len(m.compressionMethods) + 2
+	if len(m.serverName) > 0 {
+		size += 9 + len(m.serverName)
+	}
+	if len(m.supportedPoints) > 0 {
+		size += 5 + len(m.supportedPoints)
+	}
+	if m.ticketSupported {
+		size += 4 + len(m.sessionTicket)
+	}
+	if m.secureRenegotiationSupported {
+		size += 5 + len(m.secureRenegotiation)
+	}
+	if m.extendedMasterSecret {
+		size += 4
+	}
+	if m.scts {
+		size += 4
+	}
+	if m.earlyData {
+		size += 4
+	}
+	if m.quicTransportParameters != nil {
+		size += 4 + len(m.quicTransportParameters)
+	}
+	if len(m.encryptedClientHello) > 0 {
+		size += 4 + len(m.encryptedClientHello)
+	}
+	if m.ocspStapling {
+		size += 9
+	}
+	if len(m.supportedCurves) > 0 {
+		size += 6 + 2*len(m.supportedCurves)
+	}
+	if len(m.supportedSignatureAlgorithms) > 0 {
+		size += 6 + 2*len(m.supportedSignatureAlgorithms)
+	}
+	if len(m.supportedSignatureAlgorithmsCert) > 0 {
+		size += 6 + 2*len(m.supportedSignatureAlgorithmsCert)
+	}
+	if len(m.alpnProtocols) > 0 {
+		size += 6
+		for _, proto := range m.alpnProtocols {
+			size += 1 + len(proto)
+		}
+	}
+	if len(m.supportedVersions) > 0 {
+		size += 5 + 2*len(m.supportedVersions)
+	}
+	if len(m.cookie) > 0 {
+		size += 6 + len(m.cookie)
+	}
+	if len(m.keyShares) > 0 {
+		size += 6
+		for _, ks := range m.keyShares {
+			size += 4 + len(ks.data)
+		}
+	}
+	if len(m.pskModes) > 0 {
+		size += 5 + len(m.pskModes)
+	}
+	if len(m.pskIdentities) > 0 {
+		size += 8
+		for _, psk := range m.pskIdentities {
+			size += 6 + len(psk.label)
+		}
+		for _, binder := range m.pskBinders {
+			size += 1 + len(binder)
+		}
+	}
+	return size
+}
+
 func (m *clientHelloMsg) marshal() ([]byte, error) {
 	if m.original != nil {
 		return m.original, nil
@@ -2216,7 +2293,8 @@ func transcriptMsg(msg handshakeMessage, h transcriptHash) error {
 	}
 	buf := getBuf(bufSize)
 	defer putBuf(buf)
-	b := cryptobyte.NewBuilder(buf[:0])
+	b := cryptobyte.GetBuilder(buf[:0])
+	defer cryptobyte.PutBuilder(b)
 	if err := msg.marshalTo(b); err != nil {
 		return err
 	}

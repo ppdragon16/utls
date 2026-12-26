@@ -957,22 +957,14 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
 		return c.sendAlert(alertInternalError)
 	}
 
-	var signedBuf *[64]byte
-	var signed []byte
-	if sigHash != directSigning {
-		signedBuf = digest64Pool.Get().(*[64]byte)
-		signed = signedMessageInto(signedBuf[:0], sigHash, serverSignatureContext, hs.transcript)
-	} else {
-		signed = signedMessage(sigHash, serverSignatureContext, hs.transcript)
-	}
+	signedBuf := hashState208Pool.Get().(*[208]byte)
+	signed := signedMessageInto(signedBuf[:0], sigHash, serverSignatureContext, hs.transcript)
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
 		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := hs.cert.PrivateKey.(crypto.Signer).Sign(c.config.rand(), signed, signOpts)
-	if signedBuf != nil {
-		digest64Pool.Put(signedBuf)
-	}
+	hashState208Pool.Put(signedBuf)
 	if err != nil {
 		public := hs.cert.PrivateKey.(crypto.Signer).Public()
 		if rsaKey, ok := public.(*rsa.PublicKey); ok && sigType == signatureRSAPSS &&
@@ -1224,19 +1216,11 @@ func (hs *serverHandshakeStateTLS13) readClientCertificate() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: client certificate used with invalid signature algorithm")
 		}
-		var signedBuf *[64]byte
-		var signed []byte
-		if sigHash != directSigning {
-			signedBuf = digest64Pool.Get().(*[64]byte)
-			signed = signedMessageInto(signedBuf[:0], sigHash, clientSignatureContext, hs.transcript)
-		} else {
-			signed = signedMessage(sigHash, clientSignatureContext, hs.transcript)
-		}
+		signedBuf := hashState208Pool.Get().(*[208]byte)
+		signed := signedMessageInto(signedBuf[:0], sigHash, clientSignatureContext, hs.transcript)
 		err = verifyHandshakeSignature(sigType, c.peerCertificates[0].PublicKey,
 			sigHash, signed, certVerify.signature)
-		if signedBuf != nil {
-			digest64Pool.Put(signedBuf)
-		}
+		hashState208Pool.Put(signedBuf)
 		if err != nil {
 			c.sendAlert(alertDecryptError)
 			return errors.New("tls: invalid signature by the client certificate: " + err.Error())

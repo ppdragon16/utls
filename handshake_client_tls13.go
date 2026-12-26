@@ -1004,7 +1004,7 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	}
 	// [UTLS SECTION ENDS]
 
-	if decompressedCertBuf != nil {
+	if decompressedCertBuf != nil || c.config.VerifyPeerCertificate == nil {
 		if len(certMsg.certificate.SignedCertificateTimestamps) > 0 {
 			scts := make([][]byte, len(certMsg.certificate.SignedCertificateTimestamps))
 			for i, sct := range certMsg.certificate.SignedCertificateTimestamps {
@@ -1051,19 +1051,11 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: certificate used with invalid signature algorithm")
 	}
-	var signedBuf *[64]byte
-	var signed []byte
-	if sigHash != directSigning {
-		signedBuf = digest64Pool.Get().(*[64]byte)
-		signed = signedMessageInto(signedBuf[:0], sigHash, serverSignatureContext, hs.transcript)
-	} else {
-		signed = signedMessage(sigHash, serverSignatureContext, hs.transcript)
-	}
+	signedBuf := hashState208Pool.Get().(*[208]byte)
+	signed := signedMessageInto(signedBuf[:0], sigHash, serverSignatureContext, hs.transcript)
 	err = verifyHandshakeSignature(sigType, c.peerCertificates[0].PublicKey,
 		sigHash, signed, certVerify.signature)
-	if signedBuf != nil {
-		digest64Pool.Put(signedBuf)
-	}
+	hashState208Pool.Put(signedBuf)
 	if err != nil {
 		c.sendAlert(alertDecryptError)
 		return errors.New("tls: invalid signature by the server certificate: " + err.Error())
@@ -1182,22 +1174,14 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
 		return c.sendAlert(alertInternalError)
 	}
 
-	var signedBuf *[64]byte
-	var signed []byte
-	if sigHash != directSigning {
-		signedBuf = digest64Pool.Get().(*[64]byte)
-		signed = signedMessageInto(signedBuf[:0], sigHash, clientSignatureContext, hs.transcript)
-	} else {
-		signed = signedMessage(sigHash, clientSignatureContext, hs.transcript)
-	}
+	signedBuf := hashState208Pool.Get().(*[208]byte)
+	signed := signedMessageInto(signedBuf[:0], sigHash, clientSignatureContext, hs.transcript)
 	signOpts := crypto.SignerOpts(sigHash)
 	if sigType == signatureRSAPSS {
 		signOpts = pssOptionsForHash(sigHash)
 	}
 	sig, err := cert.PrivateKey.(crypto.Signer).Sign(c.config.rand(), signed, signOpts)
-	if signedBuf != nil {
-		digest64Pool.Put(signedBuf)
-	}
+	hashState208Pool.Put(signedBuf)
 	if err != nil {
 		c.sendAlert(alertInternalError)
 		return errors.New("tls: failed to sign handshake: " + err.Error())
@@ -1275,7 +1259,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
 	session.useBy = uint64(c.config.time().Add(lifetime).Unix())
 	session.ageAdd = msg.ageAdd
 	session.EarlyData = c.quic != nil && msg.maxEarlyData == 0xffffffff // RFC 9001, Section 4.6.1
-	session.ticket = msg.label
+	session.ticket = bytes.Clone(msg.label)
 	if c.quic != nil && c.quic.enableSessionEvents {
 		c.quicStoreSession(session)
 		return nil

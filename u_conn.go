@@ -371,103 +371,16 @@ func (uconn *UConn) removeSNIExtension() {
 	}
 }
 
-// Handshake runs the client handshake using given clientHandshakeState
-// Requires hs.hello, and, optionally, hs.session to be set.
-func (c *UConn) Handshake() error {
-	return c.HandshakeContext(context.Background())
+func (c *Conn) owningUConn() *UConn {
+	if c.utls.sessionController != nil {
+		return c.utls.sessionController.uconnRef
+	}
+	return nil
 }
 
-// HandshakeContext runs the client or server handshake
-// protocol if it has not yet been run.
-//
-// The provided Context must be non-nil. If the context is canceled before
-// the handshake is complete, the handshake is interrupted and an error is returned.
-// Once the handshake has completed, cancellation of the context will not affect the
-// connection.
-func (c *UConn) HandshakeContext(ctx context.Context) error {
-	// Delegate to unexported method for named return
-	// without confusing documented signature.
-	return c.handshakeContext(ctx)
-}
-
-func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
-	// Fast sync/atomic-based exit if there is no handshake in flight and the
-	// last one succeeded without an error. Avoids the expensive context setup
-	// and mutex for most Read and Write calls.
-	if c.isHandshakeComplete.Load() {
-		return nil
-	}
-
-	handshakeCtx := ctx
-	var cancel context.CancelFunc
-	if c.quic != nil || !c.isClient || (c.config != nil && c.config.GetClientCertificate != nil) {
-		handshakeCtx, cancel = context.WithCancel(ctx)
-		// Note: defer this before registering the cancellation callback
-		// so that we can tell the difference between the input being canceled and
-		// this cancellation. In the former case, we need to close the connection.
-		defer cancel()
-	}
-
-	// Register a cancellation callback if this context might be canceled.
-	// (The background context cannot).
-	//
-	// If ctx is canceled before the handshake returns, close the connection
-	// to unblock any pending I/O and return the context error.
-	if c.quic != nil {
-		c.quic.cancelc = handshakeCtx.Done()
-		c.quic.cancel = cancel
-	} else if ctx.Done() != nil {
-		var wg sync.WaitGroup
-		var ctxErr error
-		wg.Add(1)
-		stop := context.AfterFunc(ctx, func() {
-			defer wg.Done()
-			// Close the connection, discarding the error
-			if c.conn != nil {
-				_ = c.conn.Close()
-			}
-			ctxErr = ctx.Err()
-		})
-		defer func() {
-			if !stop() {
-				wg.Wait()
-				if ctxErr != nil {
-					// Return context error to user.
-					ret = ctxErr
-				}
-			}
-		}()
-	}
-
-	c.handshakeMutex.Lock()
-	defer c.handshakeMutex.Unlock()
-
-	if err := c.handshakeErr; err != nil {
-		return err
-	}
-	if c.isHandshakeComplete.Load() {
-		return nil
-	}
-
-	c.in.Lock()
-	defer c.unlockRead()
-
-	defer c.enterHandshake()()
-
-	// [uTLS section begins]
-	if c.isClient {
-		c.handshakeErr = c.BuildHandshakeState()
-	}
-	// [uTLS section ends]
-	if c.handshakeErr == nil {
-		c.handshakeErr = c.handshakeFn(handshakeCtx)
-	}
-
-	// Release key share keys and ECH context after handshake — they are only
-	// needed during the TLS handshake (for ECDHE, ML-KEM decapsulation, and
-	// ECH encryption/confirmation). Nil'ing both the State13 pointer target and
-	// the embedded keyShareKeysVal ensures TLS 1.2 connections (which zero
-	// State13 before returning here) never retain ML-KEM/ECDHE private keys.
+// clearPostHandshakeState releases ephemeral key share private keys and ECH
+// context once a handshake finishes (whether it succeeded or failed).
+func (c *UConn) clearPostHandshakeState() {
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
 		c.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = nil
@@ -478,111 +391,28 @@ func (c *UConn) handshakeContext(ctx context.Context) (ret error) {
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
 	c.releaseECHCtx()
-
-	if c.handshakeErr == nil {
-		c.handshakes++
-		if c.hand != nil && c.hand.Len() == 0 {
-			c.hand.Reset()
-		}
-		if c.input.Len() == 0 && c.rawInput != nil && c.rawInput.Len() == 0 {
-			c.rawInput.Reset()
-		}
-	} else {
-		// If an error occurred during the hadshake try to flush the
-		// alert that might be left in the buffer.
-		c.flush()
-	}
-
-	if c.handshakeErr == nil && !c.isHandshakeComplete.Load() {
-		c.handshakeErr = errors.New("tls: internal error: handshake should have had a result")
-	}
-	if c.handshakeErr != nil && c.isHandshakeComplete.Load() {
-		panic("tls: internal error: handshake returned an error but is marked successful")
-	}
-
-	if c.quic != nil {
-		if c.handshakeErr == nil {
-			c.quicHandshakeComplete()
-			// Provide the 1-RTT read secret now that the handshake is complete.
-			// The QUIC layer MUST NOT decrypt 1-RTT packets prior to completing
-			// the handshake (RFC 9001, Section 5.7).
-			c.quicSetReadSecret(QUICEncryptionLevelApplication, c.cipherSuite, c.in.trafficSecret)
-		} else {
-			var a alert
-			c.out.Lock()
-			if !errors.As(c.out.err, &a) {
-				a = alertInternalError
-			}
-			c.out.Unlock()
-			// Return an error which wraps both the handshake error and
-			// any alert error we may have sent, or alertInternalError
-			// if we didn't send an alert.
-			// Truncate the text of the alert to 0 characters.
-			c.handshakeErr = fmt.Errorf("%w%.0w", c.handshakeErr, AlertError(a))
-		}
-		close(c.quic.blockedc)
-		close(c.quic.signalc)
-	}
-
-	return c.handshakeErr
 }
 
-// Copy-pasted from tls.Conn in its entirety. But c.Handshake() is now utls' one, not tls.
+// Handshake runs the client handshake using given clientHandshakeState
+// Requires hs.hello, and, optionally, hs.session to be set.
+func (c *UConn) Handshake() error {
+	return c.Conn.Handshake()
+}
+
+// HandshakeContext runs the client or server handshake
+// protocol if it has not yet been run.
+//
+// The provided Context must be non-nil. If the context is canceled before
+// the handshake is complete, the handshake is interrupted and an error is returned.
+// Once the handshake has completed, cancellation of the context will not affect the
+// connection.
+func (c *UConn) HandshakeContext(ctx context.Context) error {
+	return c.Conn.HandshakeContext(ctx)
+}
+
 // Write writes data to the connection.
 func (c *UConn) Write(b []byte) (int, error) {
-	// interlock with Close below
-	for {
-		x := c.activeCall.Load()
-		if x&1 != 0 {
-			return 0, net.ErrClosed
-		}
-		if c.activeCall.CompareAndSwap(x, x+2) {
-			break
-		}
-	}
-	defer c.activeCall.Add(-2)
-
-	if err := c.Handshake(); err != nil {
-		return 0, err
-	}
-
-	c.out.Lock()
-	defer c.out.Unlock()
-
-	if err := c.out.err; err != nil {
-		return 0, err
-	}
-
-	if !c.isHandshakeComplete.Load() {
-		return 0, alertInternalError
-	}
-
-	if c.closeNotifySent {
-		return 0, errShutdown
-	}
-
-	// SSL 3.0 and TLS 1.0 are susceptible to a chosen-plaintext
-	// attack when using block mode ciphers due to predictable IVs.
-	// This can be prevented by splitting each Application Data
-	// record into two records, effectively randomizing the IV.
-	//
-	// https://www.openssl.org/~bodo/tls-cbc.txt
-	// https://bugzilla.mozilla.org/show_bug.cgi?id=665814
-	// https://www.imperialviolet.org/2012/01/15/beastfollowup.html
-
-	var m int
-	if len(b) > 1 && c.vers <= VersionTLS10 {
-		if _, ok := c.out.cipher.(cipher.BlockMode); ok {
-			n, err := c.writeRecordLocked(recordTypeApplicationData, b[:1])
-			if err != nil {
-				return n, c.out.setErrorLocked(err)
-			}
-			m, b = 1, b[1:]
-		}
-	}
-
-	n, err := c.writeRecordLocked(recordTypeApplicationData, b)
-	return n + m, c.out.setErrorLocked(err)
+	return c.Conn.Write(b)
 }
 
 func (uconn *UConn) ApplyConfig() error {
@@ -1446,59 +1276,7 @@ func (c *Conn) effectiveMaxSupportedVersion(isClient bool) uint16 {
 // has not yet completed. See [Conn.SetDeadline], [Conn.SetReadDeadline], and
 // [Conn.SetWriteDeadline].
 func (c *UConn) Read(b []byte) (int, error) {
-	if err := c.Handshake(); err != nil {
-		return 0, err
-	}
-	if len(b) == 0 {
-		// Put this after Handshake, in case people were calling
-		// Read(nil) for the side effect of the Handshake.
-		return 0, nil
-	}
-
-	c.in.Lock()
-	defer c.unlockRead()
-
-	for c.input.Len() == 0 {
-		if err := c.readRecord(); err != nil {
-			return 0, err
-		}
-		if c.hand.Len() > 0 {
-			for c.hand.Len() > 0 {
-				if err := c.handlePostHandshakeMessage(); err != nil {
-					return 0, err
-				}
-			}
-			if c.hand.Len() == 0 {
-				c.hand.Reset()
-			}
-		}
-	}
-
-	n, _ := c.input.Read(b)
-
-	// If a close-notify alert is waiting, read it so that we can return (n,
-	// EOF) instead of (n, nil), to signal to the HTTP response reading
-	// goroutine that the connection is now closed. This eliminates a race
-	// where the HTTP response reading goroutine would otherwise not observe
-	// the EOF until its next read, by which time a client goroutine might
-	// have already tried to reuse the HTTP connection for a new request.
-	// See https://golang.org/cl/76400046 and https://golang.org/issue/3514
-	if n != 0 && c.input.Len() == 0 && c.rawInput.Len() > 0 &&
-		recordType(c.rawInput.Bytes()[0]) == recordTypeAlert {
-		if err := c.readRecord(); err != nil {
-			return n, err // will be io.EOF on closeNotify
-		}
-	}
-
-	// Return the idle rawInput backing buffer to the pool once both c.input
-	// (which slices rawInput's backing array) and c.rawInput are drained.
-	// The rawInput BytesBuffer object identity stays unchanged for XTLS Vision.
-	if c.input.Len() == 0 && c.rawInput.Len() == 0 {
-		c.input.Reset(nil)
-		c.rawInput.Reset()
-	}
-
-	return n, nil
+	return c.Conn.Read(b)
 }
 
 // handleRenegotiation processes a HelloRequest handshake message.
@@ -1625,36 +1403,6 @@ func (c *UConn) handleRenegotiation() error {
 		// Flush any buffered fatal alert and recycle c.sendBuf on failure.
 		c.flush()
 	}
+	c.clearPostHandshakeState()
 	return c.handshakeErr
-}
-
-// handlePostHandshakeMessage processes a handshake message arrived after the
-// handshake is complete. Up to TLS 1.2, it indicates the start of a renegotiation.
-func (c *UConn) handlePostHandshakeMessage() error {
-	if c.vers != VersionTLS13 {
-		return c.handleRenegotiation()
-	}
-
-	msg, err := c.readHandshake(nil)
-	if err != nil {
-		return err
-	}
-	c.retryCount++
-	if c.retryCount > maxUselessRecords {
-		c.sendAlert(alertUnexpectedMessage)
-		return c.in.setErrorLocked(errors.New("tls: too many non-advancing records"))
-	}
-
-	switch msg := msg.(type) {
-	case *newSessionTicketMsgTLS13:
-		return c.handleNewSessionTicket(msg)
-	case *keyUpdateMsg:
-		return c.handleKeyUpdate(msg)
-	}
-	// The QUIC layer is supposed to treat an unexpected post-handshake CertificateRequest
-	// as a QUIC-level PROTOCOL_VIOLATION error (RFC 9001, Section 4.4). Returning an
-	// unexpected_message alert here doesn't provide it with enough information to distinguish
-	// this condition from other unexpected messages. This is probably fine.
-	c.sendAlert(alertUnexpectedMessage)
-	return fmt.Errorf("tls: received unexpected handshake message of type %T", msg)
 }
