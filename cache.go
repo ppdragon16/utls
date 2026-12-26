@@ -122,12 +122,6 @@ func (h *certHandles) addOwned(e *cacheEntry) {
 	h.entries = append(h.entries, e)
 }
 
-// add takes a reference on e and records it for release.
-func (h *certHandles) add(e *cacheEntry) {
-	e.refs.Add(1)
-	h.entries = append(h.entries, e)
-}
-
 // release decrements every reference and evicts entries whose refcount reaches
 // zero. It is idempotent so it can safely run both as an explicit cleanup and
 // as the finalizer target.

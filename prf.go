@@ -206,29 +206,29 @@ func keysFromMasterSecretInto(dst []byte, version uint16, suite *cipherSuite, ma
 }
 
 func newFinishedHash(version uint16, cipherSuite *cipherSuite) finishedHash {
-	var buffer []byte
-	if version >= VersionTLS12 {
-		buffer = []byte{}
-	}
-
-	prf, hash := prfAndHashForVersion(version, cipherSuite)
-	if hash != 0 {
-		// TLS 1.2 only ever reads h.client; avoid maintaining and hashing a duplicate h.server.
-		return finishedHash{hash.New(), nil, nil, nil, buffer, version, hash, prf, false}
-	}
-
-	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, 0, prf, false}
+	return newFinishedHashInternal(version, cipherSuite, false)
 }
 
 func newPooledFinishedHash(version uint16, cipherSuite *cipherSuite) finishedHash {
+	return newFinishedHashInternal(version, cipherSuite, true)
+}
+
+func newFinishedHashInternal(version uint16, cipherSuite *cipherSuite, pooled bool) finishedHash {
 	var buffer []byte
 	if version >= VersionTLS12 {
 		buffer = []byte{}
 	}
 
-	prf, hash := prfAndHashForVersion(version, cipherSuite)
-	if hash != 0 {
-		return finishedHash{PooledHashNew(hash), nil, nil, nil, buffer, version, hash, prf, true}
+	prf, hashAlg := prfAndHashForVersion(version, cipherSuite)
+	if hashAlg != 0 {
+		// TLS 1.2 only ever reads h.client; avoid maintaining and hashing a duplicate h.server.
+		var clientHash hash.Hash
+		if pooled {
+			clientHash = PooledHashNew(hashAlg)
+		} else {
+			clientHash = hashAlg.New()
+		}
+		return finishedHash{clientHash, nil, nil, nil, buffer, version, hashAlg, prf, pooled}
 	}
 
 	return finishedHash{sha1.New(), sha1.New(), md5.New(), md5.New(), buffer, version, 0, prf, false}
@@ -297,56 +297,43 @@ func (h finishedHash) appendSum(dst []byte) []byte {
 	return h.client.Sum(dst)
 }
 
-// clientSumInto writes the contents of the verify_data member of a client's
-// Finished message into dst (len == finishedVerifyLength), avoiding heap allocs.
-func (h finishedHash) clientSumInto(dst, masterSecret []byte) []byte {
+func (h finishedHash) finishedSumInto(dst, masterSecret []byte, label string) []byte {
 	sumBuf := digest64Pool.Get().(*[64]byte)
 	sum := h.appendSum(sumBuf[:0])
 	var out []byte
 	if h.hash != 0 {
-		out = tls12.PRFByHashInto(h.hash, dst[:finishedVerifyLength], masterSecret, clientFinishedLabel, sum)
+		out = tls12.PRFByHashInto(h.hash, dst[:finishedVerifyLength], masterSecret, label, sum)
 	} else {
-		out = h.prf(masterSecret, clientFinishedLabel, sum, finishedVerifyLength)
+		out = h.prf(masterSecret, label, sum, finishedVerifyLength)
 		copy(dst[:finishedVerifyLength], out)
 		out = dst[:finishedVerifyLength]
 	}
 	digest64Pool.Put(sumBuf)
 	return out
+}
+
+// clientSumInto writes the contents of the verify_data member of a client's
+// Finished message into dst (len == finishedVerifyLength), avoiding heap allocs.
+func (h finishedHash) clientSumInto(dst, masterSecret []byte) []byte {
+	return h.finishedSumInto(dst, masterSecret, clientFinishedLabel)
 }
 
 // clientSum returns the contents of the verify_data member of a client's
 // Finished message.
 func (h finishedHash) clientSum(masterSecret []byte) []byte {
-	var buf [finishedVerifyLength]byte
-	out := make([]byte, finishedVerifyLength)
-	copy(out, h.clientSumInto(buf[:], masterSecret))
-	return out
+	return h.finishedSumInto(make([]byte, finishedVerifyLength), masterSecret, clientFinishedLabel)
 }
 
 // serverSumInto writes the contents of the verify_data member of a server's
 // Finished message into dst (len == finishedVerifyLength), avoiding heap allocs.
 func (h finishedHash) serverSumInto(dst, masterSecret []byte) []byte {
-	sumBuf := digest64Pool.Get().(*[64]byte)
-	sum := h.appendSum(sumBuf[:0])
-	var out []byte
-	if h.hash != 0 {
-		out = tls12.PRFByHashInto(h.hash, dst[:finishedVerifyLength], masterSecret, serverFinishedLabel, sum)
-	} else {
-		out = h.prf(masterSecret, serverFinishedLabel, sum, finishedVerifyLength)
-		copy(dst[:finishedVerifyLength], out)
-		out = dst[:finishedVerifyLength]
-	}
-	digest64Pool.Put(sumBuf)
-	return out
+	return h.finishedSumInto(dst, masterSecret, serverFinishedLabel)
 }
 
 // serverSum returns the contents of the verify_data member of a server's
 // Finished message.
 func (h finishedHash) serverSum(masterSecret []byte) []byte {
-	var buf [finishedVerifyLength]byte
-	out := make([]byte, finishedVerifyLength)
-	copy(out, h.serverSumInto(buf[:], masterSecret))
-	return out
+	return h.finishedSumInto(make([]byte, finishedVerifyLength), masterSecret, serverFinishedLabel)
 }
 
 // hashForClientCertificate returns the handshake messages so far, pre-hashed if
@@ -413,8 +400,8 @@ func ekmFromMasterSecret(version uint16, suite *cipherSuite, masterSecret, clien
 		if context != nil {
 			seedLen += 2 + len(context)
 		}
-		seedBuf := hkdf.GetBufOrMake(seedLen)
-		defer hkdf.PutBufIfSet(seedBuf)
+		seedBuf := getBuf(seedLen)
+		defer putBuf(seedBuf)
 		seed := seedBuf[:0]
 
 		seed = append(seed, clientRandom...)

@@ -282,7 +282,21 @@ func (hc *halfConn) changeCipherSpec() error {
 	return nil
 }
 
-func (hc *halfConn) setTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte) {
+func (hc *halfConn) recycleCipherLocked() {
+	if x, ok := hc.cipher.(*xorNonceAEAD); ok {
+		x.aead = nil
+		clear(x.nonceMask[:])
+		clear(x.nonceBuf[:])
+		xorNonceAEADPool.Put(x)
+	}
+	hc.cipher = nil
+	if hc.trafficSecret != nil {
+		clear(hc.trafficSecret)
+		hc.trafficSecret = nil
+	}
+}
+
+func (hc *halfConn) setTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte, createCipher bool) {
 	// Recycle the old AEAD wrapper if it came from a pool.
 	if x, ok := hc.cipher.(*xorNonceAEAD); ok {
 		x.aead = nil
@@ -292,10 +306,21 @@ func (hc *halfConn) setTrafficSecret(suite *cipherSuiteTLS13, level QUICEncrypti
 	}
 	hc.trafficSecret = secret
 	hc.level = level
-	hc.cipher = suite.newAEAD(secret)
+	if createCipher {
+		hc.cipher = suite.newAEAD(secret)
+	} else {
+		hc.cipher = nil
+	}
 	for i := range hc.seq {
 		hc.seq[i] = 0
 	}
+}
+
+// setTrafficSecret updates hc's traffic secret and, for non-QUIC connections,
+// derives the TLS record-layer AEAD. QUIC handles packet protection itself so
+// record-layer AEADs are never used and skipped.
+func (c *Conn) setTrafficSecret(hc *halfConn, suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte) {
+	hc.setTrafficSecret(suite, level, secret, c.quic == nil)
 }
 
 // incSeq increments the sequence number.
@@ -433,7 +458,7 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 				return nil, 0, alertBadRecordMAC
 			}
 		case *prefixNonceAEAD:
-			// TLS 1.2 AES-GCM: explicitNonceLen == 8.
+			// TLS 1.2 AES-GCM: explicitNonceLen == 8 (never used in TLS 1.3).
 			const explicitNonceLen = aeadNonceLength - noncePrefixLength
 			if len(payload) < explicitNonceLen {
 				return nil, 0, alertBadRecordMAC
@@ -441,15 +466,10 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 			nonce := payload[:explicitNonceLen]
 			payload = payload[explicitNonceLen:]
 
-			var additionalData []byte
-			if hc.version == VersionTLS13 {
-				additionalData = record[:recordHeaderLen]
-			} else {
-				additionalData = append(hc.scratchBuf[:0], hc.seq[:]...)
-				additionalData = append(additionalData, record[:3]...)
-				n := len(payload) - c.Overhead()
-				additionalData = append(additionalData, byte(n>>8), byte(n))
-			}
+			additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
+			additionalData = append(additionalData, record[:3]...)
+			n := len(payload) - c.Overhead()
+			additionalData = append(additionalData, byte(n>>8), byte(n))
 
 			var err error
 			plaintext, err = c.Open(payload[:0], nonce, payload, additionalData)
@@ -611,30 +631,15 @@ func (hc *halfConn) encrypt(record, payload []byte, rand io.Reader) ([]byte, err
 			record = c.Seal(record, hc.seq[:], payload, additionalData)
 		}
 	case *prefixNonceAEAD:
-		// TLS 1.2 AES-GCM: explicitNonceLen == 8; reuse seq as explicit nonce.
+		// TLS 1.2 AES-GCM: explicitNonceLen == 8; reuse seq as explicit nonce (never used in TLS 1.3).
 		const explicitNonceLen = aeadNonceLength - noncePrefixLength
 		var explicitNonce []byte
 		record, explicitNonce = sliceForAppend(record, explicitNonceLen)
 		copy(explicitNonce, hc.seq[:])
 
-		if hc.version == VersionTLS13 {
-			record = append(record, payload...)
-
-			// Encrypt the actual ContentType and replace the plaintext one.
-			record = append(record, record[0])
-			record[0] = byte(recordTypeApplicationData)
-
-			n := len(payload) + 1 + c.Overhead()
-			record[3] = byte(n >> 8)
-			record[4] = byte(n)
-
-			record = c.Seal(record[:recordHeaderLen],
-				explicitNonce, record[recordHeaderLen:], record[:recordHeaderLen])
-		} else {
-			additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
-			additionalData = append(additionalData, record[:recordHeaderLen]...)
-			record = c.Seal(record, explicitNonce, payload, additionalData)
-		}
+		additionalData := append(hc.scratchBuf[:0], hc.seq[:]...)
+		additionalData = append(additionalData, record[:recordHeaderLen]...)
+		record = c.Seal(record, explicitNonce, payload, additionalData)
 	case cipher.Stream:
 		mac := tls10MAC(hc.mac, hc.scratchBuf[:0], hc.seq[:], record[:recordHeaderLen], payload, nil)
 		record, dst = sliceForAppend(record, len(payload)+len(mac))
@@ -1238,7 +1243,10 @@ var (
 func (c *Conn) writeFinishedRecord(verifyData []byte, transcript transcriptHash) (int, error) {
 	c.out.Lock()
 	defer c.out.Unlock()
+	return c.writeFinishedRecordLocked(verifyData, transcript)
+}
 
+func (c *Conn) writeFinishedRecordLocked(verifyData []byte, transcript transcriptHash) (int, error) {
 	if len(verifyData) <= 60 {
 		buf := digest64Pool.Get().(*[64]byte)
 		defer digest64Pool.Put(buf)
@@ -1253,11 +1261,7 @@ func (c *Conn) writeFinishedRecord(verifyData []byte, transcript transcriptHash)
 		}
 		return c.writeRecordLocked(recordTypeHandshake, data)
 	}
-	return c.writeHandshakeRecordLocked(&finishedMsg{verifyData: verifyData}, transcript)
-}
-
-func (c *Conn) writeHandshakeRecordLocked(msg handshakeMessage, transcript transcriptHash) (int, error) {
-	data, err := msg.marshal()
+	data, err := (&finishedMsg{verifyData: verifyData}).marshal()
 	if err != nil {
 		return 0, err
 	}
@@ -1283,20 +1287,7 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 			return c.writeRecordLocked(recordTypeHandshake, m.original)
 		}
 	case *finishedMsg:
-		if len(m.verifyData) <= 60 {
-			buf := digest64Pool.Get().(*[64]byte)
-			defer digest64Pool.Put(buf)
-			buf[0] = typeFinished
-			buf[1] = 0
-			buf[2] = 0
-			buf[3] = byte(len(m.verifyData))
-			copy(buf[4:], m.verifyData)
-			data := buf[:4+len(m.verifyData)]
-			if transcript != nil {
-				transcript.Write(data)
-			}
-			return c.writeRecordLocked(recordTypeHandshake, data)
-		}
+		return c.writeFinishedRecordLocked(m.verifyData, transcript)
 	case *keyUpdateMsg:
 		idx := 0
 		if m.updateRequested {
@@ -1646,24 +1637,21 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
 	}
 
 	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret)
-	c.in.setTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)
+	c.setTrafficSecret(&c.in, cipherSuite, QUICEncryptionLevelInitial, newSecret)
 
 	if keyUpdate.updateRequested {
 		c.out.Lock()
 		defer c.out.Unlock()
 
-		var msgBytes [5]byte
-		msgBytes[0] = typeKeyUpdate
-		msgBytes[3] = 1
-		// updateRequested = false -> msgBytes[4] = 0
-		if _, err := c.writeRecordLocked(recordTypeHandshake, msgBytes[:]); err != nil {
+		// updateRequested = false -> keyUpdateBytes[0]
+		if _, err := c.writeRecordLocked(recordTypeHandshake, keyUpdateBytes[0][:]); err != nil {
 			// Surface the error at the next write.
 			c.out.setErrorLocked(err)
 			return nil
 		}
 
 		newSecret := cipherSuite.nextTrafficSecret(c.out.trafficSecret)
-		c.out.setTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)
+		c.setTrafficSecret(&c.out, cipherSuite, QUICEncryptionLevelInitial, newSecret)
 	}
 
 	return nil
@@ -1713,11 +1701,10 @@ func (c *Conn) Read(b []byte) (int, error) {
 	// the EOF until its next read, by which time a client goroutine might
 	// have already tried to reuse the HTTP connection for a new request.
 	// See https://golang.org/cl/76400046 and https://golang.org/issue/3514
+	var readErr error
 	if n != 0 && c.input.Len() == 0 && c.rawInput.Len() > 0 &&
 		recordType(c.rawInput.Bytes()[0]) == recordTypeAlert {
-		if err := c.readRecord(); err != nil {
-			return n, err // will be io.EOF on closeNotify
-		}
+		readErr = c.readRecord() // will be io.EOF on closeNotify
 	}
 
 	// Return the idle rawInput backing buffer to the pool once both c.input
@@ -1728,7 +1715,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		c.rawInput.Reset()
 	}
 
-	return n, nil
+	return n, readErr
 }
 
 // recycleReadBuffersLocked resets rawInput/hand and clears c.input.
@@ -1748,10 +1735,22 @@ func (c *Conn) recycleReadBuffersLocked() {
 }
 
 // tryRecycleReadBuffers attempts a single non-blocking TryLock on c.in and
-// recycles rawInput/hand if no reader currently holds the lock.
+// c.out to recycle pooled buffers, return xorNonceAEAD wrappers, and wipe
+// traffic/resumption secrets once the connection is closed.
 func (c *Conn) tryRecycleReadBuffers() {
+	closed := c.closed.Load()
 	if c.in.TryLock() {
 		c.recycleReadBuffersLocked()
+		if closed {
+			if c.in.err == nil {
+				c.in.err = net.ErrClosed
+			}
+			c.in.recycleCipherLocked()
+			if c.resumptionSecret != nil {
+				clear(c.resumptionSecret)
+				c.resumptionSecret = nil
+			}
+		}
 		c.in.Unlock()
 	}
 	if c.out.TryLock() {
@@ -1760,18 +1759,19 @@ func (c *Conn) tryRecycleReadBuffers() {
 			c.sendBuf = nil
 		}
 		c.buffering = false
+		if closed {
+			if c.out.err == nil {
+				c.out.err = net.ErrClosed
+			}
+			c.out.recycleCipherLocked()
+		}
 		c.out.Unlock()
 	}
 }
 
-// unlockRead releases c.in, recycling rawInput/hand immediately if Close ran
-// while c.in was held. The post-unlock closed re-check closes the preemption
-// window where Close stored closed=true and failed TryLock between the first
-// check and c.in.Unlock().
+// unlockRead releases c.in, recycling pooled buffers and ciphers immediately if
+// Close ran while c.in was held.
 func (c *Conn) unlockRead() {
-	if c.closed.Load() {
-		c.recycleReadBuffersLocked()
-	}
 	c.in.Unlock()
 	if c.closed.Load() {
 		c.tryRecycleReadBuffers()
@@ -1848,6 +1848,9 @@ func (c *Conn) closeNotify() error {
 	defer c.out.Unlock()
 
 	if !c.closeNotifySent {
+		if c.out.err != nil && c.out.cipher == nil {
+			return c.out.err
+		}
 		// Set a Write Deadline to prevent possibly blocking forever.
 		c.SetWriteDeadline(time.Now().Add(time.Second * 5))
 		c.closeNotifyErr = c.sendAlertLocked(alertCloseNotify)
@@ -1964,8 +1967,10 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 		}
 	} else {
 		// If an error occurred during the handshake try to flush the
-		// alert that might be left in the buffer.
+		// alert that might be left in the buffer, and recycle any pooled
+		// read buffers so failed handshakes (e.g. DoT) do not leak them.
 		c.flush()
+		c.recycleReadBuffersLocked()
 	}
 
 	if c.handshakeErr == nil && !c.isHandshakeComplete.Load() {

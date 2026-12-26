@@ -43,22 +43,22 @@ type echServerContext struct {
 }
 
 type serverHandshakeStateTLS13 struct {
-	c              *Conn
-	ctx            context.Context
-	clientHello    *clientHelloMsg
-	hello          *serverHelloMsg
-	sentDummyCCS   bool
-	usingPSK       bool
-	earlyData      bool
-	suite          *cipherSuiteTLS13
-	cert           *Certificate
-	sigAlg         SignatureScheme
-	earlySecret    *tls13.EarlySecret
+	c                 *Conn
+	ctx               context.Context
+	clientHello       *clientHelloMsg
+	hello             *serverHelloMsg
+	sentDummyCCS      bool
+	usingPSK          bool
+	earlyData         bool
+	suite             *cipherSuiteTLS13
+	cert              *Certificate
+	sigAlg            SignatureScheme
+	earlySecret       *tls13.EarlySecret
 	sharedKey         []byte
 	sharedKeyBuf      [64]byte
 	serverShareBuf    [mlkem.CiphertextSize768 + x25519PublicKeySize]byte
 	masterSecret      *tls13.MasterSecret
-	trafficSecret  []byte // client_application_traffic_secret_0
+	trafficSecret     []byte // client_application_traffic_secret_0
 	transcript        hash.Hash
 	clientFinished    []byte
 	clientFinishedBuf [64]byte
@@ -68,6 +68,7 @@ type serverHandshakeStateTLS13 struct {
 func (hs *serverHandshakeStateTLS13) handshake() error {
 	c := hs.c
 	defer func() {
+		clear(hs.sharedKey)
 		clear(hs.sharedKeyBuf[:])
 		if hs.transcript != nil {
 			PooledHashPut(hs.transcript)
@@ -453,14 +454,22 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 
 		hs.earlySecret = tls13.NewEarlySecret(hs.suite.hash, sessionState.secret)
 		binderKey := hs.earlySecret.ResumptionBinderKey()
-		// Clone the transcript in case a HelloRetryRequest was recorded.
-		transcript := cloneHash(hs.transcript, hs.suite.hash)
-		if transcript == nil {
-			c.sendAlert(alertInternalError)
-			return errors.New("tls: internal error: failed to clone hash")
+		// Only clone hs.transcript when a HelloRetryRequest was recorded;
+		// otherwise hs.transcript is still empty before checkForResumption.
+		var transcript hash.Hash
+		if c.didHRR {
+			transcript = cloneHash(hs.transcript, hs.suite.hash)
+			if transcript == nil {
+				clear(binderKey)
+				c.sendAlert(alertInternalError)
+				return errors.New("tls: internal error: failed to clone hash")
+			}
+		} else {
+			transcript = PooledHashNew(hs.suite.hash)
 		}
 		clientHelloBytes, err := hs.clientHello.marshalWithoutBinders()
 		if err != nil {
+			clear(binderKey)
 			PooledHashPut(transcript)
 			c.sendAlert(alertInternalError)
 			return err
@@ -469,8 +478,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 		var binderBuf [64]byte
 		pskBinder := hkdf.TLS13FinishedHashInto(hs.suite.hash, binderBuf[:0], binderKey, transcript)
 		clear(binderKey)
-		PooledHashPut(transcript)
 		if !hmac.Equal(hs.clientHello.pskBinders[i], pskBinder) {
+			PooledHashPut(transcript)
 			c.sendAlert(alertDecryptError)
 			return errors.New("tls: invalid PSK binder")
 		}
@@ -480,14 +489,23 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
 			sessionState.alpnProtocol == c.clientProtocol {
 			hs.earlyData = true
 
-			transcript := PooledHashNew(hs.suite.hash)
-			defer PooledHashPut(transcript)
-			if err := transcriptMsg(hs.clientHello, transcript); err != nil {
-				return err
+			var earlyTranscript hash.Hash
+			if !c.didHRR && hs.clientHello.original != nil {
+				// Reuse transcript which already hashed ClientHello through binders.
+				transcript.Write(hs.clientHello.original[len(clientHelloBytes):])
+				earlyTranscript = transcript
+			} else {
+				earlyTranscript = PooledHashNew(hs.suite.hash)
+				defer PooledHashPut(earlyTranscript)
+				if err := transcriptMsg(hs.clientHello, earlyTranscript); err != nil {
+					PooledHashPut(transcript)
+					return err
+				}
 			}
-			earlyTrafficSecret := hs.earlySecret.ClientEarlyTrafficSecret(transcript)
+			earlyTrafficSecret := hs.earlySecret.ClientEarlyTrafficSecret(earlyTranscript)
 			c.quicSetReadSecret(QUICEncryptionLevelEarly, hs.suite.id, earlyTrafficSecret)
 		}
+		PooledHashPut(transcript)
 
 		c.didResume = true
 		c.peerCertificates = sessionState.peerCertificates
@@ -842,8 +860,8 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
 	clear(hs.sharedKey)
 	hs.sharedKey = nil
 	hs.masterSecret = masterSecret
-	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
-	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
+	c.setTrafficSecret(&c.in, hs.suite, QUICEncryptionLevelHandshake, clientSecret)
+	c.setTrafficSecret(&c.out, hs.suite, QUICEncryptionLevelHandshake, serverSecret)
 
 	if c.quic != nil {
 		if c.hand.Len() != 0 {
@@ -989,7 +1007,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
 	var serverSecret []byte
 	var expMasterSecret *tls13.ExporterMasterSecret
 	hs.trafficSecret, serverSecret, expMasterSecret = hs.masterSecret.ApplicationAndExporterSecrets(hs.transcript)
-	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret)
+	c.setTrafficSecret(&c.out, hs.suite, QUICEncryptionLevelApplication, serverSecret)
 
 	if c.quic != nil {
 		if c.hand.Len() != 0 {
@@ -1048,11 +1066,14 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
 
 	hs.clientFinished = hkdf.TLS13FinishedHashInto(hs.suite.hash, hs.clientFinishedBuf[:0], c.in.trafficSecret, hs.transcript)
 	if len(hs.clientFinished) <= 60 {
-		var stackBuf [64]byte
-		stackBuf[0] = typeFinished
-		stackBuf[3] = byte(len(hs.clientFinished))
-		copy(stackBuf[4:], hs.clientFinished)
-		hs.transcript.Write(stackBuf[:4+len(hs.clientFinished)])
+		buf := digest64Pool.Get().(*[64]byte)
+		buf[0] = typeFinished
+		buf[1] = 0
+		buf[2] = 0
+		buf[3] = byte(len(hs.clientFinished))
+		copy(buf[4:], hs.clientFinished)
+		hs.transcript.Write(buf[:4+len(hs.clientFinished)])
+		digest64Pool.Put(buf)
 	} else {
 		finishedMsg := &finishedMsg{
 			verifyData: hs.clientFinished,
@@ -1255,7 +1276,7 @@ func (hs *serverHandshakeStateTLS13) readClientFinished() error {
 		return errors.New("tls: invalid client finished hash")
 	}
 
-	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
+	c.setTrafficSecret(&c.in, hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
 
 	return nil
 }

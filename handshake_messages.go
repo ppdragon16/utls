@@ -1186,9 +1186,7 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 		return false
 	}
 
-	var seenStack [16]uint16
-	seen := seenStack[:0]
-	var seenMap map[uint16]struct{}
+	var seen extSet
 	for !extensions.Empty() {
 		var extension uint16
 		var extData cryptobyte.String
@@ -1196,26 +1194,8 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 			!extensions.ReadUint16LengthPrefixed(&extData) {
 			return false
 		}
-		if seenMap != nil {
-			if _, dup := seenMap[extension]; dup {
-				return false
-			}
-			seenMap[extension] = struct{}{}
-		} else {
-			for _, id := range seen {
-				if id == extension {
-					return false
-				}
-			}
-			if len(seen) < cap(seen) {
-				seen = append(seen, extension)
-			} else {
-				seenMap = make(map[uint16]struct{}, len(seen)+4)
-				for _, id := range seen {
-					seenMap[id] = struct{}{}
-				}
-				seenMap[extension] = struct{}{}
-			}
+		if !seen.add(extension) {
+			return false
 		}
 
 		switch extension {
@@ -2219,22 +2199,20 @@ func transcriptMsg(msg handshakeMessage, h transcriptHash) error {
 	}
 
 	if m, ok := msg.(*finishedMsg); ok && len(m.verifyData) <= 60 {
-		var stackBuf [64]byte
-		stackBuf[0] = typeFinished
-		stackBuf[3] = byte(len(m.verifyData))
-		copy(stackBuf[4:], m.verifyData)
-		h.Write(stackBuf[:4+len(m.verifyData)])
+		buf := digest64Pool.Get().(*[64]byte)
+		buf[0] = typeFinished
+		buf[1] = 0
+		buf[2] = 0
+		buf[3] = byte(len(m.verifyData))
+		copy(buf[4:], m.verifyData)
+		h.Write(buf[:4+len(m.verifyData)])
+		digest64Pool.Put(buf)
 		return nil
 	}
 
 	bufSize := 2048
 	if sm, ok := msg.(interface{ marshaledSize() int }); ok {
 		bufSize = max(sm.marshaledSize(), 64)
-	} else {
-		switch msg.(type) {
-		case *certificateMsg, *certificateMsgTLS13, *utlsCompressedCertificateMsg:
-			bufSize = maxHandshake
-		}
 	}
 	buf := getBuf(bufSize)
 	defer putBuf(buf)

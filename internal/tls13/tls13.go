@@ -13,14 +13,6 @@ import (
 	"github.com/refraction-networking/utls/internal/hkdf"
 )
 
-// GetBuffer, if non-nil, is used instead of make([]byte, size) for temporary
-// scratch buffers within this package. Set via the parent tls package's
-// SetBufferPool.
-var GetBuffer func(int) []byte
-
-// PutBuffer, if non-nil, returns a scratch buffer obtained via GetBuffer.
-var PutBuffer func([]byte)
-
 // We don't set the service indicator in this package but we delegate that to
 // the underlying functions because the TLS 1.3 KDF does not have a standard of
 // its own.
@@ -88,8 +80,9 @@ const (
 )
 
 // Precomputed non-PSK early secrets and their "derived" values per RFC 8446 Section 7.1:
-//   earlySecret = HKDF-Extract(0^L, 0^L)
-//   derived     = Derive-Secret(earlySecret, "derived", "")
+//
+//	earlySecret = HKDF-Extract(0^L, 0^L)
+//	derived     = Derive-Secret(earlySecret, "derived", "")
 var (
 	noPSKEarlySecretSHA256 = [32]byte{
 		0x33, 0xad, 0x0a, 0x1c, 0x60, 0x7e, 0xc0, 0x3b,

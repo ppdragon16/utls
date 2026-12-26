@@ -201,18 +201,10 @@ func (st *hkdfState) expandWithKeyInto(k hashKind, info, out []byte) {
 
 // expandInto writes HKDF-Expand(prk, info, len(out)) into out using st.
 func (st *hkdfState) expandInto(k hashKind, prk, info, out []byte) {
-	hashLen := k.size()
-	blockSize := k.blockSize()
-
-	n := (len(out) + hashLen - 1) / hashLen
-	if n > 255 {
-		panic("hkdf: requested key length too large")
-	}
-	if n == 0 {
+	if len(out) == 0 {
 		return
 	}
-
-	st.initKey(prk, blockSize)
+	st.initKey(prk, k.blockSize())
 	st.expandWithKeyInto(k, info, out)
 }
 
@@ -305,13 +297,7 @@ func Extract(h crypto.Hash, secret, salt []byte) []byte {
 // Section 2.3), writing directly into dst without heap allocations.
 func ExpandBytesInto(h crypto.Hash, dst, prk, info []byte) []byte {
 	kind := hashKindForHash(h)
-	hashLen := kind.size()
-
-	n := (len(dst) + hashLen - 1) / hashLen
-	if n > 255 {
-		panic("hkdf: requested key length too large")
-	}
-	if n == 0 {
+	if len(dst) == 0 {
 		return dst
 	}
 
@@ -449,8 +435,7 @@ func TLS12PHashLabel(h crypto.Hash, result, secret []byte, label string, seed []
 		}
 
 		// A(i+1) = HMAC(secret, A(i))
-		st.hmacWithKeyInto(kind, a, st.transcriptBuf[:hashLen])
-		copy(a, st.transcriptBuf[:hashLen])
+		st.hmacWithKeyInto(kind, a, a)
 	}
 
 	putState(st, kind)
@@ -703,7 +688,7 @@ func GetBufOrMake(size int) []byte {
 }
 
 func PutBufIfSet(buf []byte) {
-	if PutBuffer != nil && buf != nil {
+	if PutBuffer != nil && cap(buf) > 0 {
 		PutBuffer(buf)
 	}
 }

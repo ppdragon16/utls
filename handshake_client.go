@@ -23,8 +23,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/refraction-networking/utls/cryptobyte"
 	"github.com/refraction-networking/utls/internal/byteorder"
 	"github.com/refraction-networking/utls/internal/fips140tls"
+	"github.com/refraction-networking/utls/internal/hkdf"
 	"github.com/refraction-networking/utls/internal/hpke"
 	"github.com/refraction-networking/utls/internal/tls13"
 )
@@ -263,15 +265,15 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 }
 
 type echClientContext struct {
-	config          *echConfig
-	hpkeContext     *hpke.Sender
-	encapsulatedKey []byte
-	innerHello      *clientHelloMsg
-	innerTranscript hash.Hash
-	kdfID           uint16
-	aeadID          uint16
-	echRejected     bool
-	retryConfigs    []byte
+	config           *echConfig
+	hpkeContext      *hpke.Sender
+	encapsulatedKey  []byte
+	innerHello       *clientHelloMsg
+	innerTranscript  hash.Hash
+	kdfID            uint16
+	aeadID           uint16
+	echRejected      bool
+	retryConfigs     []byte
 	outerECHPayload  []byte
 	encodedInner     []byte
 	encodedInnerPool []byte
@@ -607,7 +609,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	// [UTLS SECTION END]
 	transcript := PooledHashNew(cipherSuite.hash)
 	defer PooledHashPut(transcript)
-	if err := computeAndUpdatePSK(hello, binderKey, transcript, cipherSuite.finishedHash); err != nil {
+	if err := computeAndUpdatePSK(hello, binderKey, transcript, cipherSuite.hash); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -946,6 +948,19 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 }
 
 func (hs *clientHandshakeState) establishKeys() error {
+	if hs.suite.cipher == nil {
+		switch hs.suite.id {
+		case TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			TLS_RSA_WITH_AES_128_GCM_SHA256,
+			TLS_RSA_WITH_AES_256_GCM_SHA384,
+			TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+			TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305:
+			return hs.establishAEADKeys()
+		}
+	}
 	c := hs.c
 
 	var keyBuf [192]byte
@@ -966,6 +981,28 @@ func (hs *clientHandshakeState) establishKeys() error {
 
 	c.in.prepareCipherSpec(c.vers, serverCipher, serverHash)
 	c.out.prepareCipherSpec(c.vers, clientCipher, clientHash)
+	return nil
+}
+
+// establishAEADKeys handles the standard TLS 1.2 AEAD suites via concrete
+// constructors so keyBuf stays on the stack instead of escaping through the
+// indirect hs.suite.aead function pointer.
+func (hs *clientHandshakeState) establishAEADKeys() error {
+	c := hs.c
+	var keyBuf [96]byte
+	defer clear(keyBuf[:])
+	_, _, clientKey, serverKey, clientIV, serverIV :=
+		keysFromMasterSecretInto(keyBuf[:], c.vers, hs.suite, hs.masterSecret, hs.hello.random, hs.serverHello.random, 0, hs.suite.keyLen, hs.suite.ivLen)
+	var clientCipher, serverCipher aead
+	if hs.suite.id == TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305 || hs.suite.id == TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305 {
+		clientCipher = aeadChaCha20Poly1305(clientKey, clientIV)
+		serverCipher = aeadChaCha20Poly1305(serverKey, serverIV)
+	} else {
+		clientCipher = aeadAESGCM(clientKey, clientIV)
+		serverCipher = aeadAESGCM(serverKey, serverIV)
+	}
+	c.in.prepareCipherSpec(c.vers, serverCipher, nil)
+	c.out.prepareCipherSpec(c.vers, clientCipher, nil)
 	return nil
 }
 
@@ -1440,12 +1477,35 @@ func hostnameInSNI(name string) string {
 	return name
 }
 
-func computeAndUpdatePSK(m *clientHelloMsg, binderKey []byte, transcript hash.Hash, finishedHash func([]byte, hash.Hash) []byte) error {
-	helloBytes, err := m.marshalWithoutBinders()
-	if err != nil {
-		return err
+func computeAndUpdatePSK(m *clientHelloMsg, binderKey []byte, transcript hash.Hash, h crypto.Hash) error {
+	bindersLen := 2 // uint16 length prefix
+	for _, binder := range m.pskBinders {
+		bindersLen += 1 + len(binder)
 	}
-	transcript.Write(helloBytes)
-	pskBinders := [][]byte{finishedHash(binderKey, transcript)}
+	var fullMessage []byte
+	if m.original != nil {
+		fullMessage = m.original
+	} else {
+		buf := getBuf(1024)
+		defer putBuf(buf)
+		b := cryptobyte.NewBuilder(buf[:0])
+		if err := m.marshalTo(b); err != nil {
+			return err
+		}
+		var err error
+		fullMessage, err = b.Bytes()
+		if err != nil {
+			return err
+		}
+	}
+	if len(fullMessage) < bindersLen {
+		return errors.New("tls: internal error: ClientHello shorter than PSK binders")
+	}
+	transcript.Write(fullMessage[:len(fullMessage)-bindersLen])
+	if len(m.pskBinders) == 1 && len(m.pskBinders[0]) == h.Size() {
+		hkdf.TLS13FinishedHashInto(h, m.pskBinders[0][:0], binderKey, transcript)
+		return nil
+	}
+	pskBinders := [][]byte{hkdf.TLS13FinishedHash(h, binderKey, transcript)}
 	return m.updateBinders(pskBinders)
 }

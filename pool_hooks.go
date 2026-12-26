@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/refraction-networking/utls/internal/hkdf"
-	"github.com/refraction-networking/utls/internal/tls13"
 )
 
 // BytesBuffer is the interface used by Conn.hand and Conn.rawInput.
@@ -70,8 +69,6 @@ func NewBytesBuffer() BytesBuffer {
 // Passing nil for both get and put restores the default make([]byte, n)
 // behavior.
 func SetBufferPool(get func(int) []byte, put func([]byte)) {
-	tls13.GetBuffer = get
-	tls13.PutBuffer = put
 	hkdf.GetBuffer = get
 	hkdf.PutBuffer = put
 	GetBuffer = get
@@ -89,7 +86,7 @@ func getBuf(size int) []byte {
 
 // putBuf returns a buffer to the injected pool, if one is configured.
 func putBuf(buf []byte) {
-	if PutBuffer != nil {
+	if PutBuffer != nil && cap(buf) > 0 {
 		PutBuffer(buf)
 	}
 }
@@ -162,5 +159,5 @@ func HKDFExtract(h crypto.Hash, secret, salt []byte) []byte {
 // When SetBufferPool has been called, the label buffer and inner HMAC
 // scratch are served from the pool.
 func HKDFExpandLabel(hash crypto.Hash, secret []byte, label string, context []byte, length int) []byte {
-	return tls13.ExpandLabel(hash, secret, label, context, length)
+	return hkdf.ExpandTLS13Label(hash, secret, label, context, length)
 }

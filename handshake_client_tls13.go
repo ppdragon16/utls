@@ -501,7 +501,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 				return err
 			}
 
-			if err := computeAndUpdatePSK(hello, hs.binderKey, transcript, hs.suite.finishedHash); err != nil {
+			if err := computeAndUpdatePSK(hello, hs.binderKey, transcript, hs.suite.hash); err != nil {
 				return err
 			}
 		} else {
@@ -789,19 +789,11 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: invalid X25519MLKEM768 server key share")
 		}
-		if len(mlkemShared)+len(sharedKey) <= len(hybridShared) {
-			n := copy(hybridShared[:], mlkemShared)
-			n += copy(hybridShared[n:], sharedKey)
-			clear(mlkemShared)
-			sharedKey = hybridShared[:n]
-		} else {
-			combined := make([]byte, len(mlkemShared)+len(sharedKey))
-			n := copy(combined, mlkemShared)
-			copy(combined[n:], sharedKey)
-			clear(mlkemShared)
-			defer clear(combined)
-			sharedKey = combined
-		}
+		// ML-KEM-768 (32B) || X25519 (32B) == 64B == len(hybridShared).
+		n := copy(hybridShared[:], mlkemShared)
+		n += copy(hybridShared[n:], sharedKey)
+		clear(mlkemShared)
+		sharedKey = hybridShared[:n]
 	}
 	// [uTLS] SECTION BEGIN
 	if hs.serverHello.serverShare.group == X25519Kyber768Draft00 {
@@ -811,19 +803,11 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: invalid X25519Kyber768Draft00 server key share")
 		}
-		if len(sharedKey)+len(kyberShared) <= len(hybridShared) {
-			n := copy(hybridShared[:], sharedKey)
-			n += copy(hybridShared[n:], kyberShared)
-			clear(kyberShared)
-			sharedKey = hybridShared[:n]
-		} else {
-			combined := make([]byte, len(sharedKey)+len(kyberShared))
-			n := copy(combined, sharedKey)
-			copy(combined[n:], kyberShared)
-			clear(kyberShared)
-			defer clear(combined)
-			sharedKey = combined
-		}
+		// X25519 (32B) || Kyber-768 (32B) == 64B == len(hybridShared).
+		n := copy(hybridShared[:], sharedKey)
+		n += copy(hybridShared[n:], kyberShared)
+		clear(kyberShared)
+		sharedKey = hybridShared[:n]
 	}
 	// [uTLS] SECTION END
 	c.curveID = hs.serverHello.serverShare.group
@@ -836,8 +820,8 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 	clientSecret, serverSecret, masterSecret := earlySecret.DeriveHandshakeSecrets(sharedKey, hs.transcript)
 	clear(hybridShared[:])
 	clear(ecdhSharedKey)
-	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
-	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
+	c.setTrafficSecret(&c.out, hs.suite, QUICEncryptionLevelHandshake, clientSecret)
+	c.setTrafficSecret(&c.in, hs.suite, QUICEncryptionLevelHandshake, serverSecret)
 
 	if c.quic != nil {
 		if c.hand.Len() != 0 {
@@ -1125,7 +1109,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
 	var serverSecret []byte
 	var expMasterSecret *tls13.ExporterMasterSecret
 	hs.trafficSecret, serverSecret, expMasterSecret = hs.masterSecret.ApplicationAndExporterSecrets(hs.transcript)
-	c.in.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret)
+	c.setTrafficSecret(&c.in, hs.suite, QUICEncryptionLevelApplication, serverSecret)
 
 	err = c.config.writeKeyLog(keyLogLabelClientTraffic, hs.hello.random, hs.trafficSecret)
 	if err != nil {
@@ -1237,7 +1221,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 		return err
 	}
 
-	c.out.setTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
+	c.setTrafficSecret(&c.out, hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
 
 	if !c.config.SessionTicketsDisabled && c.effectiveClientSessionCache() != nil {
 		c.resumptionSecret = hs.masterSecret.ResumptionMasterSecret(hs.transcript)
