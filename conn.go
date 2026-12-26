@@ -938,6 +938,12 @@ func (c *Conn) sendAlertLocked(err alert) error {
 	if c.quic != nil {
 		return c.out.setErrorLocked(&net.OpError{Op: "local error", Err: err})
 	}
+	if c.closed.Load() && c.out.cipher == nil {
+		if c.out.err != nil {
+			return c.out.err
+		}
+		return net.ErrClosed
+	}
 
 	switch err {
 	case alertNoRenegotiation, alertCloseNotify:
@@ -1492,6 +1498,21 @@ func (c *Conn) Write(b []byte) (int, error) {
 	return n + m, c.out.setErrorLocked(err)
 }
 
+// beginRenegotiation marks the handshake incomplete while checking that c.out
+// has not already been closed and recycled concurrently by Close/unlockWrite.
+func (c *Conn) beginRenegotiation() error {
+	c.out.Lock()
+	defer c.out.Unlock()
+	if c.closed.Load() || (c.out.err != nil && c.out.cipher == nil) {
+		if c.out.err != nil {
+			return c.out.err
+		}
+		return net.ErrClosed
+	}
+	c.isHandshakeComplete.Store(false)
+	return nil
+}
+
 // handleRenegotiation processes a HelloRequest handshake message.
 func (c *Conn) handleRenegotiation() error {
 	if c.vers == VersionTLS13 {
@@ -1530,9 +1551,9 @@ func (c *Conn) handleRenegotiation() error {
 	c.handshakeMutex.Lock()
 	defer c.handshakeMutex.Unlock()
 
-	c.out.Lock()
-	c.isHandshakeComplete.Store(false)
-	c.out.Unlock()
+	if err := c.beginRenegotiation(); err != nil {
+		return err
+	}
 	if c.handshakeErr = c.clientHandshake(context.Background()); c.handshakeErr == nil {
 		c.handshakes++
 	} else {
@@ -1593,6 +1614,10 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
 	if keyUpdate.updateRequested {
 		c.out.Lock()
 		defer c.out.Unlock()
+
+		if c.closed.Load() || (c.out.err != nil && c.out.cipher == nil) {
+			return nil
+		}
 
 		// updateRequested = false -> keyUpdateBytes[0]
 		if _, err := c.writeRecordLocked(recordTypeHandshake, keyUpdateBytes[0][:]); err != nil {

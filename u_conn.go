@@ -1317,9 +1317,9 @@ func (c *UConn) handleRenegotiation() error {
 	c.handshakeMutex.Lock()
 	defer c.handshakeMutex.Unlock()
 
-	c.out.Lock()
-	c.isHandshakeComplete.Store(false)
-	c.out.Unlock()
+	if err := c.beginRenegotiation(); err != nil {
+		return err
+	}
 
 	defer c.enterHandshake()()
 

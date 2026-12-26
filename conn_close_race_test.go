@@ -612,4 +612,32 @@ func TestCloseWhileWriteInFlightRecyclesOutCipher(t *testing.T) {
 			t.Fatalf("secret[%d] = %d, want 0 (wiped)", i, b)
 		}
 	}
+
+	// Verify post-recycle read-side c.out operations never write plaintext.
+	var written atomic.Int32
+	c.conn = &countingWriteConn{Conn: c1, writes: &written}
+	c.cipherSuite = TLS_AES_128_GCM_SHA256
+	c.in.trafficSecret = make([]byte, 32)
+	if err := c.handleKeyUpdate(&keyUpdateMsg{updateRequested: true}); err != nil {
+		t.Fatalf("handleKeyUpdate after recycle: %v", err)
+	}
+	if err := c.sendAlert(alertUnexpectedMessage); err != net.ErrClosed {
+		t.Fatalf("sendAlert after recycle = %v, want net.ErrClosed", err)
+	}
+	if err := c.beginRenegotiation(); err != net.ErrClosed {
+		t.Fatalf("beginRenegotiation after recycle = %v, want net.ErrClosed", err)
+	}
+	if n := written.Load(); n != 0 {
+		t.Fatalf("wrote %d bytes to underlying conn after c.out recycle, want 0", n)
+	}
+}
+
+type countingWriteConn struct {
+	net.Conn
+	writes *atomic.Int32
+}
+
+func (c *countingWriteConn) Write(p []byte) (int, error) {
+	c.writes.Add(int32(len(p)))
+	return len(p), nil
 }
