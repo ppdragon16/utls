@@ -457,7 +457,7 @@ func TestCloseRacesTLS13HandshakeAndRead(t *testing.T) {
 		}
 
 		for i := range 32 {
-			c1, c2 := net.Pipe()
+			c1, c2 := localPipe(t)
 			srv := Server(c2, serverCfg)
 			cli := Client(c1, clientCfg)
 
@@ -473,9 +473,12 @@ func TestCloseRacesTLS13HandshakeAndRead(t *testing.T) {
 			}()
 			go func() {
 				defer wg.Done()
-				// Close at varying points during the handshake to exercise the
+				// Stagger Close slightly across iterations to exercise the
 				// window where Handshake() holds c.in (and not c.out) while
 				// installing TLS 1.3 handshake/app traffic secrets.
+				if d := time.Duration(i%8) * 50 * time.Microsecond; d > 0 {
+					time.Sleep(d)
+				}
 				if i%2 == 0 {
 					_ = srv.Close()
 					_ = cli.Close()

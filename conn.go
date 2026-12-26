@@ -120,9 +120,10 @@ type Conn struct {
 	// and reader-handoff. Protected by in.Mutex.
 	buffersRecycled bool
 
-	// closed is set once by Close() immediately after setting bit 0 of
-	// activeCall. unlockRead() checks closed instead of activeCall so
-	// steady-state Read never bounces activeCall's write-side cache line.
+	// closed is set once by Close() (after closeNotify() and before
+	// c.conn.Close() wakes blocked readers). unlockRead() checks closed
+	// instead of activeCall so steady-state Read never bounces activeCall's
+	// write-side cache line.
 	closed atomic.Bool
 
 	// Separate read-side hot fields from write-side hot fields so concurrent
