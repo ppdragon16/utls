@@ -414,27 +414,30 @@ type SupportedPointsExtension struct {
 	SupportedPoints []uint8
 }
 
+func readUint8BytesExt(b []byte, extID uint16, vals []uint8, overflowErr string) (int, error) {
+	if len(vals) > 0xff {
+		return 0, errors.New(overflowErr)
+	}
+	extLen := 5 + len(vals)
+	if len(b) < extLen {
+		return 0, io.ErrShortBuffer
+	}
+	b[0] = byte(extID >> 8)
+	b[1] = byte(extID)
+	b[2] = byte((1 + len(vals)) >> 8)
+	b[3] = byte(1 + len(vals))
+	b[4] = byte(len(vals))
+	copy(b[5:], vals)
+	return extLen, io.EOF
+}
+
 func (e *SupportedPointsExtension) Len() int {
 	return 5 + len(e.SupportedPoints)
 }
 
 func (e *SupportedPointsExtension) Read(b []byte) (int, error) {
-	if len(e.SupportedPoints) > 0xff {
-		return 0, errors.New("utls: supported_points length exceeds 255")
-	}
-	if len(b) < e.Len() {
-		return 0, io.ErrShortBuffer
-	}
 	// http://tools.ietf.org/html/rfc4492#section-5.5.2
-	b[0] = byte(extensionSupportedPoints >> 8)
-	b[1] = byte(extensionSupportedPoints)
-	b[2] = byte((1 + len(e.SupportedPoints)) >> 8)
-	b[3] = byte(1 + len(e.SupportedPoints))
-	b[4] = byte(len(e.SupportedPoints))
-	for i, pointFormat := range e.SupportedPoints {
-		b[5+i] = pointFormat
-	}
-	return e.Len(), io.EOF
+	return readUint8BytesExt(b, extensionSupportedPoints, e.SupportedPoints, "utls: supported_points length exceeds 255")
 }
 
 func (e *SupportedPointsExtension) UnmarshalJSON(data []byte) error {
@@ -1417,26 +1420,7 @@ func (e *PSKKeyExchangeModesExtension) Len() int {
 }
 
 func (e *PSKKeyExchangeModesExtension) Read(b []byte) (int, error) {
-	if len(e.Modes) > 255 {
-		return 0, errors.New("too many PSK Key Exchange modes")
-	}
-	if len(b) < e.Len() {
-		return 0, io.ErrShortBuffer
-	}
-
-	b[0] = byte(extensionPSKModes >> 8)
-	b[1] = byte(extensionPSKModes)
-
-	modesLen := len(e.Modes)
-	b[2] = byte((modesLen + 1) >> 8)
-	b[3] = byte(modesLen + 1)
-	b[4] = byte(modesLen)
-
-	if len(e.Modes) > 0 {
-		copy(b[5:], e.Modes)
-	}
-
-	return e.Len(), io.EOF
+	return readUint8BytesExt(b, extensionPSKModes, e.Modes, "too many PSK Key Exchange modes")
 }
 
 func (e *PSKKeyExchangeModesExtension) Write(b []byte) (int, error) {
@@ -1664,24 +1648,7 @@ func (e *RenegotiationInfoExtension) Len() int {
 }
 
 func (e *RenegotiationInfoExtension) Read(b []byte) (int, error) {
-	dataLen := len(e.RenegotiatedConnection)
-	if dataLen > 0xff {
-		return 0, errors.New("utls: renegotiation_info length exceeds 255")
-	}
-	if len(b) < e.Len() {
-		return 0, io.ErrShortBuffer
-	}
-
-	extBodyLen := 1 + dataLen
-
-	b[0] = byte(extensionRenegotiationInfo >> 8)
-	b[1] = byte(extensionRenegotiationInfo & 0xff)
-	b[2] = byte(extBodyLen >> 8)
-	b[3] = byte(extBodyLen)
-	b[4] = byte(dataLen)
-	copy(b[5:], e.RenegotiatedConnection)
-
-	return e.Len(), io.EOF
+	return readUint8BytesExt(b, extensionRenegotiationInfo, e.RenegotiatedConnection, "utls: renegotiation_info length exceeds 255")
 }
 
 func (e *RenegotiationInfoExtension) UnmarshalJSON(_ []byte) error {

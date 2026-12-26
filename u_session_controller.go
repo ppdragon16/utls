@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/refraction-networking/utls/internal/tls13"
 )
@@ -98,9 +99,7 @@ func (s *sessionController) assertHelloNotBuilt(caller string) {
 }
 
 func (s *sessionController) assertControllerState(caller string, desired sessionControllerState, moreDesiredStates ...sessionControllerState) {
-	if s.state != desired && !anyTrue(moreDesiredStates, func(_ int, state *sessionControllerState) bool {
-		return s.state == *state
-	}) {
+	if s.state != desired && !slices.Contains(moreDesiredStates, s.state) {
 		panic(fmt.Sprintf("tls: %s failed: undesired controller state %d", caller, s.state))
 	}
 }
@@ -314,7 +313,6 @@ func (s *sessionController) overrideSessionTicketExt(sessionTicketExt ISessionTi
 // extension, and that the PSK extension is the last extension in the extension
 // list.
 func (s *sessionController) syncSessionExts() error {
-	uAssert(s.uconnRef.clientHelloBuildStatus == NotBuilt, "tls: checkSessionExts failed: we can't modify the session after the clientHello is built")
 	s.assertNotLocked("checkSessionExts")
 	s.assertHelloNotBuilt("checkSessionExts")
 	s.assertControllerState("checkSessionExts", NoSession, SessionTicketExtInitialized, PskExtInitialized)

@@ -12,15 +12,13 @@
 package tls
 
 import (
+	"crypto/hkdf"
 	crypto_rand "crypto/rand"
+	"crypto/sha3"
 	"encoding/binary"
-	"io"
 	"math"
 	"math/rand"
 	"sync"
-
-	"golang.org/x/crypto/hkdf"
-	"golang.org/x/crypto/sha3"
 )
 
 const (
@@ -46,12 +44,12 @@ func NewPRNGSeed() (*PRNGSeed, error) {
 // newSaltedPRNGSeed is intended for use cases where a single seed needs to be
 // used in distinct contexts to produce independent random streams.
 func newSaltedPRNGSeed(seed *PRNGSeed, salt string) (*PRNGSeed, error) {
-	saltedSeed := new(PRNGSeed)
-	_, err := io.ReadFull(
-		hkdf.New(sha3.New256, seed[:], []byte(salt), nil), saltedSeed[:])
+	derived, err := hkdf.Key(sha3.New256, seed[:], []byte(salt), "", PRNGSeedLength)
 	if err != nil {
 		return nil, err
 	}
+	saltedSeed := new(PRNGSeed)
+	copy(saltedSeed[:], derived)
 	return saltedSeed, nil
 }
 
@@ -68,7 +66,8 @@ func newSaltedPRNGSeed(seed *PRNGSeed, salt string) (*PRNGSeed, error) {
 type prng struct {
 	rand              *rand.Rand
 	randomStreamMutex sync.Mutex
-	randomStream      sha3.ShakeHash
+	randomStream      *sha3.SHAKE
+	buf               [8]byte
 }
 
 // newPRNG generates a seed and creates a PRNG with that seed.
@@ -82,7 +81,7 @@ func newPRNG() (*prng, error) {
 
 // newPRNGWithSeed initializes a new PRNG using an existing seed.
 func newPRNGWithSeed(seed *PRNGSeed) (*prng, error) {
-	shake := sha3.NewShake256()
+	shake := sha3.NewSHAKE256()
 	_, err := shake.Write(seed[:])
 	if err != nil {
 		return nil, err
@@ -105,29 +104,30 @@ func newPRNGWithSaltedSeed(seed *PRNGSeed, salt string) (*prng, error) {
 }
 
 // Read reads random bytes from the PRNG stream into b. Read conforms to
-// io.Reader and always returns len(p), nil.
+// io.Reader and always returns len(b), nil.
 func (p *prng) Read(b []byte) (int, error) {
 	p.randomStreamMutex.Lock()
 	defer p.randomStreamMutex.Unlock()
 
-	// ShakeHash.Read never returns an error:
-	// https://godoc.org/golang.org/x/crypto/sha3#ShakeHash
-	_, _ = io.ReadFull(p.randomStream, b)
+	// SHAKE.Read always fills b and never returns an error.
+	_, _ = p.randomStream.Read(b)
 
 	return len(b), nil
 }
 
-// Int63 is equivalent to math/read.Int63.
+// Int63 is equivalent to math/rand.Int63.
 func (p *prng) Int63() int64 {
 	i := p.Uint64()
 	return int64(i & (1<<63 - 1))
 }
 
-// Int63 is equivalent to math/read.Uint64.
+// Uint64 is equivalent to math/rand.Uint64.
 func (p *prng) Uint64() uint64 {
-	var b [8]byte
-	p.Read(b[:])
-	return binary.BigEndian.Uint64(b[:])
+	p.randomStreamMutex.Lock()
+	_, _ = p.randomStream.Read(p.buf[:])
+	v := binary.BigEndian.Uint64(p.buf[:])
+	p.randomStreamMutex.Unlock()
+	return v
 }
 
 // Seed must exist in order to use a PRNG as a math/rand.Source. This call is

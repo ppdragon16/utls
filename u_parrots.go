@@ -5,6 +5,7 @@
 package tls
 
 import (
+	"cmp"
 	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/binary"
@@ -12,7 +13,7 @@ import (
 	"fmt"
 	"io"
 	randv2 "math/rand/v2"
-	"sort"
+	"slices"
 
 	"github.com/refraction-networking/utls/dicttls"
 )
@@ -3350,49 +3351,41 @@ func removeRandomCiphers(r *prng, s []uint16, maxRemovalProbability float64) []u
 }
 
 func shuffledCiphers(r *prng) ([]uint16, error) {
-	ciphers := make(sortableCiphers, len(cipherSuites))
+	var buf [32]sortableCipher
+	var ciphers []sortableCipher
+	if len(cipherSuites) <= len(buf) {
+		ciphers = buf[:len(cipherSuites)]
+	} else {
+		ciphers = make([]sortableCipher, len(cipherSuites))
+	}
 	perm := r.Perm(len(cipherSuites))
 	for i, suite := range cipherSuites {
-		ciphers[i] = sortableCipher{suite: suite.id,
-			isObsolete: ((suite.flags & suiteTLS12) == 0),
-			randomTag:  perm[i]}
+		ciphers[i] = sortableCipher{
+			suite:      suite.id,
+			isObsolete: (suite.flags & suiteTLS12) == 0,
+			randomTag:  perm[i],
+		}
 	}
-	sort.Sort(ciphers)
-	return ciphers.GetCiphers(), nil
+	slices.SortFunc(ciphers, func(a, b sortableCipher) int {
+		if a.isObsolete != b.isObsolete {
+			if a.isObsolete {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(a.randomTag, b.randomTag)
+	})
+	cipherIDs := make([]uint16, len(ciphers))
+	for i := range ciphers {
+		cipherIDs[i] = ciphers[i].suite
+	}
+	return cipherIDs, nil
 }
 
 type sortableCipher struct {
 	isObsolete bool
 	randomTag  int
 	suite      uint16
-}
-
-type sortableCiphers []sortableCipher
-
-func (ciphers sortableCiphers) Len() int {
-	return len(ciphers)
-}
-
-func (ciphers sortableCiphers) Less(i, j int) bool {
-	if ciphers[i].isObsolete && !ciphers[j].isObsolete {
-		return false
-	}
-	if ciphers[j].isObsolete && !ciphers[i].isObsolete {
-		return true
-	}
-	return ciphers[i].randomTag < ciphers[j].randomTag
-}
-
-func (ciphers sortableCiphers) Swap(i, j int) {
-	ciphers[i], ciphers[j] = ciphers[j], ciphers[i]
-}
-
-func (ciphers sortableCiphers) GetCiphers() []uint16 {
-	cipherIDs := make([]uint16, len(ciphers))
-	for i := range ciphers {
-		cipherIDs[i] = ciphers[i].suite
-	}
-	return cipherIDs
 }
 
 func removeRC4Ciphers(s []uint16) []uint16 {

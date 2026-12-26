@@ -249,17 +249,42 @@ func (hs *clientHandshakeStateTLS13) serverFinishedReceived() error {
 
 func (hs *clientHandshakeStateTLS13) sendClientEncryptedExtensions() error {
 	c := hs.c
-	if c.utls.applicationSettingsCodepoint != 0 {
-		clientEncryptedExtensions := &utlsClientEncryptedExtensionsMsg{
-			applicationSettingsCodepoint: c.utls.applicationSettingsCodepoint,
-			applicationSettings:          c.utls.localApplicationSettings,
-		}
-		if _, err := c.writeHandshakeRecord(clientEncryptedExtensions, hs.transcript); err != nil {
-			return err
-		}
+	cp := c.utls.applicationSettingsCodepoint
+	if cp == 0 {
+		return nil
 	}
-
-	return nil
+	settings := c.utls.localApplicationSettings
+	if len(settings) <= 54 {
+		buf := digest64Pool.Get().(*[64]byte)
+		defer digest64Pool.Put(buf)
+		extLen := 4 + len(settings)
+		bodyLen := 2 + extLen
+		buf[0] = typeEncryptedExtensions
+		buf[1] = 0
+		buf[2] = 0
+		buf[3] = byte(bodyLen)
+		buf[4] = 0
+		buf[5] = byte(extLen)
+		buf[6] = byte(cp >> 8)
+		buf[7] = byte(cp)
+		buf[8] = 0
+		buf[9] = byte(len(settings))
+		copy(buf[10:], settings)
+		data := buf[:10+len(settings)]
+		c.out.Lock()
+		defer c.out.Unlock()
+		if hs.transcript != nil {
+			hs.transcript.Write(data)
+		}
+		_, err := c.writeRecordLocked(recordTypeHandshake, data)
+		return err
+	}
+	clientEncryptedExtensions := &utlsClientEncryptedExtensionsMsg{
+		applicationSettingsCodepoint: cp,
+		applicationSettings:          settings,
+	}
+	_, err := c.writeHandshakeRecord(clientEncryptedExtensions, hs.transcript)
+	return err
 }
 
 func (hs *clientHandshakeStateTLS13) utlsReadServerParameters(encryptedExtensions *encryptedExtensionsMsg) error {
