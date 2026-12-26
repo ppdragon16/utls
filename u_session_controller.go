@@ -53,19 +53,6 @@ type sessionController struct {
 	locked bool
 }
 
-// newSessionController constructs a new SessionController
-func newSessionController(uconn *UConn) *sessionController {
-	return &sessionController{
-		uconnRef:           uconn,
-		sessionTicketExt:   nil,
-		pskExtension:       nil,
-		state:              NoSession,
-		locked:             false,
-		callingLoadSession: false,
-		loadSessionTracker: NeverCalled,
-	}
-}
-
 func (s *sessionController) isSessionLocked() bool {
 	return s.locked
 }

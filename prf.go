@@ -318,22 +318,10 @@ func (h finishedHash) clientSumInto(dst, masterSecret []byte) []byte {
 	return h.finishedSumInto(dst, masterSecret, clientFinishedLabel)
 }
 
-// clientSum returns the contents of the verify_data member of a client's
-// Finished message.
-func (h finishedHash) clientSum(masterSecret []byte) []byte {
-	return h.finishedSumInto(make([]byte, finishedVerifyLength), masterSecret, clientFinishedLabel)
-}
-
 // serverSumInto writes the contents of the verify_data member of a server's
 // Finished message into dst (len == finishedVerifyLength), avoiding heap allocs.
 func (h finishedHash) serverSumInto(dst, masterSecret []byte) []byte {
 	return h.finishedSumInto(dst, masterSecret, serverFinishedLabel)
-}
-
-// serverSum returns the contents of the verify_data member of a server's
-// Finished message.
-func (h finishedHash) serverSum(masterSecret []byte) []byte {
-	return h.finishedSumInto(make([]byte, finishedVerifyLength), masterSecret, serverFinishedLabel)
 }
 
 // hashForClientCertificate returns the handshake messages so far, pre-hashed if
@@ -377,7 +365,7 @@ func noEKMBecauseRenegotiation(label string, context []byte, length int) ([]byte
 // noEKMBecauseNoEMS is used as a value of ConnectionState.ekm when Extended
 // Master Secret is not negotiated and thus we wish to fail all key-material
 // export requests.
-func noEKMBecauseNoEMS(label string, context []byte, length int) ([]byte, error) {
+func noEKMBecauseNoEMS() ([]byte, error) {
 	return nil, errors.New("crypto/tls: ExportKeyingMaterial is unavailable when neither TLS 1.3 nor Extended Master Secret are negotiated; override with GODEBUG=tlsunsafeekm=1")
 }
 

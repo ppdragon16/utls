@@ -98,6 +98,17 @@ type utlsClientEncryptedExtensionsMsg struct {
 	customExtension              []byte
 }
 
+func (m *utlsClientEncryptedExtensionsMsg) marshaledSize() int {
+	size := 6 // type(1) + uint24 len(3) + uint16 ext list len(2)
+	if m.applicationSettingsCodepoint != 0 {
+		size += 4 + len(m.applicationSettings)
+	}
+	if len(m.customExtension) > 0 {
+		size += 4 + len(m.customExtension)
+	}
+	return size
+}
+
 func (m *utlsClientEncryptedExtensionsMsg) marshal() (x []byte, err error) {
 	if m.raw != nil {
 		return m.raw, nil

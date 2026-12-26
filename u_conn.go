@@ -213,14 +213,8 @@ func (uconn *UConn) uLoadSession() error {
 	switch uconn.sessionController.shouldLoadSession() {
 	case shouldReturn:
 	case shouldSetTicket:
-		if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
-			return errors.New("utls: ECH does not support manual session ticket override")
-		}
 		uconn.sessionController.setSessionTicketToUConn()
 	case shouldSetPsk:
-		if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
-			return errors.New("utls: ECH does not support manual PSK override")
-		}
 		uconn.sessionController.setPskToUConn()
 	case shouldLoad:
 		if cfg := uconn.config; cfg.SessionTicketsDisabled || uconn.effectiveClientSessionCache() == nil || len(cfg.EncryptedClientHelloConfigList) > 0 {

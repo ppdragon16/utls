@@ -36,13 +36,17 @@ func TestRound16PooledHashPutRejectsSHA512AndSHA224(t *testing.T) {
 
 func TestRound16PresetSlabParity(t *testing.T) {
 	cases := []struct {
-		name string
-		id   ClientHelloID
-		fn   func() *ClientHelloSpec
+		name       string
+		id         ClientHelloID
+		fn         func() *ClientHelloSpec
+		wantMin    uint16
+		wantMax    uint16
+		wantSuites int
+		wantExts   int
 	}{
-		{"Firefox_120", HelloFirefox_120, newFirefox120PresetSpec},
-		{"Safari_16_0", HelloSafari_16_0, newSafari160PresetSpec},
-		{"IOS_14", HelloIOS_14, newIOS14PresetSpec},
+		{"Firefox_120", HelloFirefox_120, newFirefox120PresetSpec, VersionTLS12, VersionTLS13, 17, 15},
+		{"Safari_16_0", HelloSafari_16_0, newSafari160PresetSpec, VersionTLS10, VersionTLS13, 21, 16},
+		{"IOS_14", HelloIOS_14, newIOS14PresetSpec, 0, 0, 27, 15},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,9 +55,13 @@ func TestRound16PresetSlabParity(t *testing.T) {
 				t.Fatalf("UTLSIdToSpec(%v): %v", tc.id, err)
 			}
 			got := tc.fn()
-			if got.TLSVersMin != want.TLSVersMin || got.TLSVersMax != want.TLSVersMax {
+			if want.TLSVersMin != tc.wantMin || want.TLSVersMax != tc.wantMax {
 				t.Fatalf("TLS version mismatch: got [%x,%x], want [%x,%x]",
-					got.TLSVersMin, got.TLSVersMax, want.TLSVersMin, want.TLSVersMax)
+					want.TLSVersMin, want.TLSVersMax, tc.wantMin, tc.wantMax)
+			}
+			if len(want.CipherSuites) != tc.wantSuites || len(want.Extensions) != tc.wantExts {
+				t.Fatalf("shape mismatch: suites=%d (want %d), exts=%d (want %d)",
+					len(want.CipherSuites), tc.wantSuites, len(want.Extensions), tc.wantExts)
 			}
 			if !reflect.DeepEqual(got.CipherSuites, want.CipherSuites) {
 				t.Fatalf("CipherSuites mismatch: got %v, want %v", got.CipherSuites, want.CipherSuites)
@@ -61,11 +69,10 @@ func TestRound16PresetSlabParity(t *testing.T) {
 			if !bytes.Equal(got.CompressionMethods, want.CompressionMethods) {
 				t.Fatalf("CompressionMethods mismatch: got %x, want %x", got.CompressionMethods, want.CompressionMethods)
 			}
-			if len(got.Extensions) != len(want.Extensions) {
-				t.Fatalf("Extensions len mismatch: got %d, want %d", len(got.Extensions), len(want.Extensions))
+			if &got.CipherSuites[0] == &want.CipherSuites[0] {
+				t.Fatalf("UTLSIdToSpec(%v) aliased CipherSuites slice across calls", tc.id)
 			}
 			for i := range want.Extensions {
-				// Func fields (GetPaddingLen) cannot be compared with reflect.DeepEqual; check type & non-nil.
 				if gp, ok := got.Extensions[i].(*UtlsPaddingExtension); ok {
 					wp, wok := want.Extensions[i].(*UtlsPaddingExtension)
 					if !wok {

@@ -2050,7 +2050,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
 			// 	return c.ekm(label, context, length)
 			// }
 			// [uTLS SECTION END]
-			return noEKMBecauseNoEMS(label, context, length)
+			return noEKMBecauseNoEMS()
 		}
 	} else {
 		state.ekm = c.ekm

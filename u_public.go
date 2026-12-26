@@ -64,128 +64,6 @@ type TLS12OnlyState struct {
 	Suite        PubCipherSuite
 }
 
-func (chs *TLS13OnlyState) private13KeyShareKeys() *keySharePrivateKeys {
-	if chs.KeyShareKeys != nil {
-		return chs.KeyShareKeys.ToPrivate()
-	}
-
-	if chs.EcdheKey != nil {
-		return &keySharePrivateKeys{
-			ecdhe: chs.EcdheKey,
-		}
-	}
-
-	return nil
-}
-
-// func kyberGoToCircl(kyberKey *mlkem768.DecapsulationKey, ecdhKey *ecdh.PrivateKey) (kem.PrivateKey, error) {
-// 	return hybrid.Kyber768X25519().UnmarshalBinaryPrivateKey(append(ecdhKey.Bytes(), kyberKey.Bytes()...))
-// }
-
-func (chs *PubClientHandshakeState) toPrivate13() *clientHandshakeStateTLS13 {
-	if chs == nil {
-		return nil
-	} else {
-		return &clientHandshakeStateTLS13{
-			c:            chs.C,
-			serverHello:  chs.ServerHello.getPrivatePtr(),
-			hello:        chs.Hello.getPrivatePtr(),
-			keyShareKeys: chs.State13.private13KeyShareKeys(),
-
-			session:   chs.Session,
-			binderKey: chs.State13.BinderKey,
-
-			certReq:       chs.State13.CertReq.toPrivate(),
-			usingPSK:      chs.State13.UsingPSK,
-			sentDummyCCS:  chs.State13.SentDummyCCS,
-			suite:         chs.State13.Suite.toPrivate(),
-			transcript:    chs.State13.Transcript,
-			trafficSecret: chs.State13.TrafficSecret,
-
-			uconn: chs.uconn,
-		}
-	}
-}
-
-func (chs13 *clientHandshakeStateTLS13) toPublic13() *PubClientHandshakeState {
-	if chs13 == nil {
-		return nil
-	} else {
-		tls13State := TLS13OnlyState{
-			KeyShareKeys:  chs13.keyShareKeys.ToPublic(),
-			EarlySecret:   chs13.earlySecret.Secret(),
-			BinderKey:     chs13.binderKey,
-			CertReq:       chs13.certReq.toPublic(),
-			UsingPSK:      chs13.usingPSK,
-			SentDummyCCS:  chs13.sentDummyCCS,
-			Suite:         chs13.suite.toPublic(),
-			TrafficSecret: chs13.trafficSecret,
-			Transcript:    chs13.transcript,
-		}
-		return &PubClientHandshakeState{
-			C:           chs13.c,
-			ServerHello: chs13.serverHello.getPublicPtr(),
-			Hello:       chs13.hello.getPublicPtr(),
-
-			Session: chs13.session,
-
-			MasterSecret: chs13.masterSecret.Secret(),
-
-			State13: tls13State,
-
-			uconn: chs13.uconn,
-		}
-	}
-}
-
-func (chs *PubClientHandshakeState) toPrivate12() *clientHandshakeState {
-	if chs == nil {
-		return nil
-	} else {
-		return &clientHandshakeState{
-			c:           chs.C,
-			serverHello: chs.ServerHello.getPrivatePtr(),
-			hello:       chs.Hello.getPrivatePtr(),
-			suite:       chs.State12.Suite.getPrivatePtr(),
-			session:     chs.Session,
-
-			masterSecret: chs.MasterSecret,
-
-			finishedHash: chs.State12.FinishedHash.getPrivateObj(),
-
-			uconn: chs.uconn,
-		}
-	}
-}
-
-func (chs12 *clientHandshakeState) toPublic12() *PubClientHandshakeState {
-	if chs12 == nil {
-		return nil
-	} else {
-		tls12State := TLS12OnlyState{
-			Suite:        chs12.suite.getPublicObj(),
-			FinishedHash: chs12.finishedHash.getPublicObj(),
-		}
-		return &PubClientHandshakeState{
-			C:           chs12.c,
-			ServerHello: chs12.serverHello.getPublicPtr(),
-			Hello:       chs12.hello.getPublicPtr(),
-
-			Session: chs12.session,
-
-			MasterSecret: chs12.masterSecret,
-
-			State12: tls12State,
-
-			uconn: chs12.uconn,
-		}
-	}
-}
-
-// type EcdheParameters interface {
-// 	ecdheParameters
-// }
-
 type CertificateRequestMsgTLS13 struct {
 	// Deprecated: crypto/tls no longer use this variable. This field won't be read or used by utls, but will still be populated.
 	// Support may be removed in the future.
@@ -252,13 +130,6 @@ func (c *cipherSuiteTLS13) copyToPublic(dst *PubCipherSuiteTLS13) *PubCipherSuit
 	return dst
 }
 
-func (c *cipherSuiteTLS13) toPublic() *PubCipherSuiteTLS13 {
-	if c == nil {
-		return nil
-	}
-	return c.copyToPublic(&PubCipherSuiteTLS13{})
-}
-
 func (c *PubCipherSuiteTLS13) toPrivate() *cipherSuiteTLS13 {
 	if c == nil {
 		return nil
@@ -299,36 +170,6 @@ type PubServerHelloMsg struct {
 
 }
 
-func (shm *PubServerHelloMsg) getPrivatePtr() *serverHelloMsg {
-	if shm == nil {
-		return nil
-	} else {
-		return &serverHelloMsg{
-			original:                     shm.Raw,
-			vers:                         shm.Vers,
-			random:                       shm.Random,
-			sessionId:                    shm.SessionId,
-			cipherSuite:                  shm.CipherSuite,
-			compressionMethod:            shm.CompressionMethod,
-			nextProtoNeg:                 shm.NextProtoNeg,
-			nextProtos:                   shm.NextProtos,
-			ocspStapling:                 shm.OcspStapling,
-			scts:                         shm.Scts,
-			extendedMasterSecret:         shm.ExtendedMasterSecret,
-			ticketSupported:              shm.TicketSupported,
-			secureRenegotiation:          shm.SecureRenegotiation,
-			secureRenegotiationSupported: shm.SecureRenegotiationSupported,
-			alpnProtocol:                 shm.AlpnProtocol,
-			supportedVersion:             shm.SupportedVersion,
-			serverShare:                  shm.ServerShare.ToPrivate(),
-			selectedIdentityPresent:      shm.SelectedIdentityPresent,
-			selectedIdentity:             shm.SelectedIdentity,
-			cookie:                       shm.Cookie,
-			selectedGroup:                shm.SelectedGroup,
-		}
-	}
-}
-
 func (shm *serverHelloMsg) copyToPublic(dst *PubServerHelloMsg) *PubServerHelloMsg {
 	if shm == nil {
 		return nil
@@ -357,13 +198,6 @@ func (shm *serverHelloMsg) copyToPublic(dst *PubServerHelloMsg) *PubServerHelloM
 		SelectedGroup:                shm.selectedGroup,
 	}
 	return dst
-}
-
-func (shm *serverHelloMsg) getPublicPtr() *PubServerHelloMsg {
-	if shm == nil {
-		return nil
-	}
-	return shm.copyToPublic(&PubServerHelloMsg{})
 }
 
 type PubClientHelloMsg struct {
@@ -1003,11 +837,8 @@ type KeySharePrivateKeys struct {
 	extraMlkem []hybridKeyShareKey
 }
 
-func (ksp *KeySharePrivateKeys) ToPrivate() *keySharePrivateKeys {
-	if ksp == nil {
-		return nil
-	}
-	return &keySharePrivateKeys{
+func (ksp *KeySharePrivateKeys) copyToPrivate(dst *keySharePrivateKeys) {
+	*dst = keySharePrivateKeys{
 		curveID:    ksp.CurveID,
 		ecdhe:      ksp.Ecdhe,
 		extraEcdhe: ksp.extraEcdhe,
@@ -1018,11 +849,17 @@ func (ksp *KeySharePrivateKeys) ToPrivate() *keySharePrivateKeys {
 	}
 }
 
-func (ksp *keySharePrivateKeys) ToPublic() *KeySharePrivateKeys {
+func (ksp *KeySharePrivateKeys) ToPrivate() *keySharePrivateKeys {
 	if ksp == nil {
 		return nil
 	}
-	return &KeySharePrivateKeys{
+	var out keySharePrivateKeys
+	ksp.copyToPrivate(&out)
+	return &out
+}
+
+func (ksp *keySharePrivateKeys) copyToPublic(dst *KeySharePrivateKeys) {
+	*dst = KeySharePrivateKeys{
 		CurveID:    ksp.curveID,
 		Ecdhe:      ksp.ecdhe,
 		extraEcdhe: ksp.extraEcdhe,
@@ -1031,4 +868,13 @@ func (ksp *keySharePrivateKeys) ToPublic() *KeySharePrivateKeys {
 		MlkemEcdhe: ksp.mlkemEcdhe,
 		extraMlkem: ksp.extraMlkem,
 	}
+}
+
+func (ksp *keySharePrivateKeys) ToPublic() *KeySharePrivateKeys {
+	if ksp == nil {
+		return nil
+	}
+	var out KeySharePrivateKeys
+	ksp.copyToPublic(&out)
+	return &out
 }

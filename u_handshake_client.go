@@ -24,37 +24,37 @@ import (
 // This function is called by (*clientHandshakeStateTLS13).readServerCertificate()
 // to retrieve the certificate out of a message read by (*Conn).readHandshake()
 func (hs *clientHandshakeStateTLS13) utlsReadServerCertificate(msg any) (processedMsg any, decompressedBuf []byte, err error) {
-	if hs.c.echAccepted {
-		// ClientHelloInner does not advertise compress_certificate (27).
+	compressedCertMsg, ok := msg.(*utlsCompressedCertificateMsg)
+	if !ok || hs.c.echAccepted || len(hs.uconn.certCompressionAlgs) == 0 {
 		return nil, nil, nil
 	}
 	for _, ext := range hs.uconn.Extensions {
-		switch ext.(type) {
-		case *UtlsCompressCertExtension:
-			// Included Compressed Certificate extension
-			if len(hs.uconn.certCompressionAlgs) > 0 {
-				compressedCertMsg, ok := msg.(*utlsCompressedCertificateMsg)
-				if ok {
-					if err = transcriptMsg(compressedCertMsg, hs.transcript); err != nil {
-						return nil, nil, err
-					}
-					msg, decompressedBuf, err = hs.decompressCertPooled(*compressedCertMsg)
-					if err != nil {
-						return nil, nil, fmt.Errorf("tls: failed to decompress certificate message: %w", err)
-					} else {
-						return msg, decompressedBuf, nil
-					}
-				}
+		if _, ok := ext.(*UtlsCompressCertExtension); ok {
+			if err = transcriptMsg(compressedCertMsg, hs.transcript); err != nil {
+				return nil, nil, err
 			}
-		default:
-			continue
+			msg, decompressedBuf, err = hs.decompressCertPooled(*compressedCertMsg)
+			if err != nil {
+				return nil, nil, fmt.Errorf("tls: failed to decompress certificate message: %w", err)
+			}
+			return msg, decompressedBuf, nil
 		}
 	}
 	return nil, nil, nil
 }
 
+type pooledBrotliCertReader struct {
+	src bytes.Reader
+	r   *brotli.Reader
+}
+
+type pooledZlibCertReader struct {
+	src bytes.Reader
+	rc  io.ReadCloser
+}
+
 var (
-	brotliCertReaderPool = sync.Pool{New: func() any { return brotli.NewReader(nil) }}
+	brotliCertReaderPool = sync.Pool{New: func() any { return &pooledBrotliCertReader{r: brotli.NewReader(nil)} }}
 	zlibCertReaderPool   sync.Pool
 	zstdCertDecoderPool  sync.Pool
 )
@@ -68,19 +68,14 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
 // On success, the caller owns the returned pooled rawMsg buffer and must return it via putBuf once
 // certificate verification completes (and after cloning any retained OCSP/SCT slices).
 func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertificateMsg) (certMsg *certificateMsgTLS13, rawMsg []byte, err error) {
-	var (
-		decompressed io.Reader
-		compressed   bytes.Reader
-		c            = hs.c
-	)
-	compressed.Reset(m.compressedCertificateMessage)
-	defer compressed.Reset(nil)
+	c := hs.c
 
 	// Check to see if the peer responded with an algorithm we advertised.
 	supportedAlg := false
 	for _, alg := range hs.uconn.certCompressionAlgs {
 		if m.algorithm == uint16(alg) {
 			supportedAlg = true
+			break
 		}
 	}
 	if !supportedAlg {
@@ -109,49 +104,56 @@ func (hs *clientHandshakeStateTLS13) decompressCertPooled(m utlsCompressedCertif
 
 	switch CertCompressionAlgo(m.algorithm) {
 	case CertCompressionBrotli:
-		br := brotliCertReaderPool.Get().(*brotli.Reader)
-		if err = br.Reset(&compressed); err != nil {
+		pb := brotliCertReaderPool.Get().(*pooledBrotliCertReader)
+		pb.src.Reset(m.compressedCertificateMessage)
+		if err = pb.r.Reset(&pb.src); err != nil {
+			pb.src.Reset(nil)
 			c.sendAlert(alertBadCertificate)
 			return nil, nil, fmt.Errorf("failed to reset brotli reader: %w", err)
 		}
 		var brOK bool
 		defer func() {
-			if brOK && br.Reset(nil) == nil {
-				brotliCertReaderPool.Put(br)
+			pb.src.Reset(nil)
+			if brOK && pb.r.Reset(nil) == nil {
+				brotliCertReaderPool.Put(pb)
 			}
 		}()
-		decompressed = br
 
-		if err = readExactDecompressed(c, decompressed, buf[4:], m.uncompressedLength); err != nil {
+		if err = readExactDecompressed(c, pb.r, buf[4:], m.uncompressedLength); err != nil {
 			return nil, nil, err
 		}
 		brOK = true
 
 	case CertCompressionZlib:
-		var rc io.ReadCloser
+		var pz *pooledZlibCertReader
 		if v := zlibCertReaderPool.Get(); v != nil {
-			rc = v.(io.ReadCloser)
-			if err = rc.(zlib.Resetter).Reset(&compressed, nil); err != nil {
+			pz = v.(*pooledZlibCertReader)
+			pz.src.Reset(m.compressedCertificateMessage)
+			if err = pz.rc.(zlib.Resetter).Reset(&pz.src, nil); err != nil {
+				pz.src.Reset(nil)
 				c.sendAlert(alertBadCertificate)
 				return nil, nil, fmt.Errorf("failed to open zlib reader: %w", err)
 			}
 		} else {
-			rc, err = zlib.NewReader(&compressed)
+			pz = &pooledZlibCertReader{}
+			pz.src.Reset(m.compressedCertificateMessage)
+			pz.rc, err = zlib.NewReader(&pz.src)
 			if err != nil {
+				pz.src.Reset(nil)
 				c.sendAlert(alertBadCertificate)
 				return nil, nil, fmt.Errorf("failed to open zlib reader: %w", err)
 			}
 		}
 		var rcOK bool
 		defer func() {
-			closeErr := rc.Close()
+			closeErr := pz.rc.Close()
+			pz.src.Reset(nil)
 			if rcOK && closeErr == nil {
-				zlibCertReaderPool.Put(rc)
+				zlibCertReaderPool.Put(pz)
 			}
 		}()
-		decompressed = rc
 
-		if err = readExactDecompressed(c, decompressed, buf[4:], m.uncompressedLength); err != nil {
+		if err = readExactDecompressed(c, pz.rc, buf[4:], m.uncompressedLength); err != nil {
 			return nil, nil, err
 		}
 		rcOK = true
@@ -350,16 +352,8 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 		return nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 
-	nextProtosLength := 0
-	for _, proto := range config.NextProtos {
-		if l := len(proto); l == 0 || l > 255 {
-			return nil, errors.New("tls: invalid NextProtos value")
-		} else {
-			nextProtosLength += 1 + l
-		}
-	}
-	if nextProtosLength > 0xffff {
-		return nil, errors.New("tls: NextProtos values too large")
+	if err := validateALPNProtocols(config.NextProtos); err != nil {
+		return nil, err
 	}
 
 	supportedVersions := c.effectiveSupportedVersions(roleClient)
@@ -412,7 +406,7 @@ func (c *Conn) makeECHInnerClientHello() (*clientHelloMsg, error) {
 	return hello, nil
 }
 
-func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClientHelloMsg, *echClientContext, error) {
+func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg, hasCurvesExt bool) (*PubClientHelloMsg, *echClientContext, error) {
 	config := c.config
 
 	serverName := c.effectiveServerName()
@@ -422,16 +416,8 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 	}
 	// [UTLS SECTION END]
 
-	nextProtosLength := 0
-	for _, proto := range config.NextProtos {
-		if l := len(proto); l == 0 || l > 255 {
-			return nil, nil, errors.New("tls: invalid NextProtos value")
-		} else {
-			nextProtosLength += 1 + l
-		}
-	}
-	if nextProtosLength > 0xffff {
-		return nil, nil, errors.New("tls: NextProtos values too large")
+	if err := validateALPNProtocols(config.NextProtos); err != nil {
+		return nil, nil, err
 	}
 
 	maxVersion := c.effectiveMaxSupportedVersion(roleClient)
@@ -440,7 +426,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg) (*PubClient
 	}
 
 	var supportedCurves []CurveID
-	if maxVersion == VersionTLS13 && len(config.CurvePreferences) != 0 {
+	if !hasCurvesExt && maxVersion == VersionTLS13 && len(config.CurvePreferences) != 0 {
 		supportedCurves = config.curvePreferences(maxVersion)
 		if len(supportedCurves) == 0 {
 			return nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
@@ -686,15 +672,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		var ksPtr *keySharePrivateKeys
 		existingKS := c.HandshakeState.State13.KeyShareKeys
 		if existingKS != nil {
-			ksPrivate = keySharePrivateKeys{
-				curveID:    existingKS.CurveID,
-				ecdhe:      existingKS.Ecdhe,
-				extraEcdhe: existingKS.extraEcdhe,
-				mlkemGroup: existingKS.mlkemGroup,
-				mlkem:      existingKS.Mlkem,
-				mlkemEcdhe: existingKS.MlkemEcdhe,
-				extraMlkem: existingKS.extraMlkem,
-			}
+			existingKS.copyToPrivate(&ksPrivate)
 			ksPtr = &ksPrivate
 		} else if c.HandshakeState.State13.EcdheKey != nil {
 			ksPrivate.ecdhe = c.HandshakeState.State13.EcdheKey
@@ -738,15 +716,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		var outKS *KeySharePrivateKeys
 		if hs13.keyShareKeys != nil {
 			if existingKS != nil {
-				*existingKS = KeySharePrivateKeys{
-					CurveID:    hs13.keyShareKeys.curveID,
-					Ecdhe:      hs13.keyShareKeys.ecdhe,
-					extraEcdhe: hs13.keyShareKeys.extraEcdhe,
-					mlkemGroup: hs13.keyShareKeys.mlkemGroup,
-					Mlkem:      hs13.keyShareKeys.mlkem,
-					MlkemEcdhe: hs13.keyShareKeys.mlkemEcdhe,
-					extraMlkem: hs13.keyShareKeys.extraMlkem,
-				}
+				hs13.keyShareKeys.copyToPublic(existingKS)
 				outKS = existingKS
 			} else {
 				outKS = hs13.keyShareKeys.ToPublic()
@@ -768,11 +738,15 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 		return err
 	}
 
+	var suite12 *cipherSuite
+	if c.HandshakeState.State12.Suite.Id != 0 {
+		suite12 = c.HandshakeState.State12.Suite.getPrivatePtr()
+	}
 	hs12 := clientHandshakeState{
 		c:            c.HandshakeState.C,
 		serverHello:  serverHello,
 		hello:        hello,
-		suite:        c.HandshakeState.State12.Suite.getPrivatePtr(),
+		suite:        suite12,
 		session:      session,
 		masterSecret: c.HandshakeState.MasterSecret,
 		finishedHash: c.HandshakeState.State12.FinishedHash.getPrivateObj(),
@@ -782,7 +756,7 @@ func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	err = hs12.handshake()
 	c.HandshakeState.C = hs12.c
 	if hs12.serverHello != serverHello {
-		c.HandshakeState.ServerHello = hs12.serverHello.getPublicPtr()
+		c.HandshakeState.ServerHello = hs12.serverHello.copyToPublic(&c.serverHelloVal)
 	}
 	c.HandshakeState.Session = hs12.session
 	c.HandshakeState.MasterSecret = hs12.masterSecret
