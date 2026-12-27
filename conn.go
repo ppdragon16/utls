@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/refraction-networking/utls/cryptobyte"
 	"golang.org/x/sys/cpu"
@@ -458,17 +459,40 @@ type cbcMode interface {
 	SetIV([]byte)
 }
 
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	aEnd := aStart + uintptr(len(a))
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	bEnd := bStart + uintptr(len(b))
+	return aStart < bEnd && bStart < aEnd
+}
+
 // decrypt authenticates and decrypts the record if protection is active at
 // this stage. The returned plaintext might overlap with the input.
 func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
+	plaintext, typ, _, err := hc.decryptInto(record, nil)
+	return plaintext, typ, err
+}
+
+// decryptInto is like decrypt, but when dst is non-empty and large enough for
+// the maximum plaintext size (and does not overlap record), AEAD records of
+// type recordTypeApplicationData are decrypted directly into dst to avoid a
+// second copy into the caller's Read buffer. usedDst reports whether the
+// returned plaintext resides in dst.
+func (hc *halfConn) decryptInto(record, dst []byte) ([]byte, recordType, bool, error) {
 	var plaintext []byte
+	var usedDst bool
+	var ptMaxLen int
 	typ := recordType(record[0])
 	payload := record[recordHeaderLen:]
 
 	// In TLS 1.3, change_cipher_spec messages are to be ignored without being
 	// decrypted. See RFC 8446, Appendix D.4.
 	if hc.version == VersionTLS13 && typ == recordTypeChangeCipherSpec {
-		return payload, typ, nil
+		return payload, typ, false, nil
 	}
 
 	paddingGood := byte(255)
@@ -488,16 +512,27 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 				additionalData = append(additionalData, byte(n>>8), byte(n))
 			}
 
+			out := payload[:0]
+			if typ == recordTypeApplicationData && len(dst) > 0 {
+				if maxPT := len(payload) - c.Overhead(); maxPT >= 0 && len(dst) >= maxPT && !slicesOverlap(dst[:maxPT], record) {
+					out = dst[:0]
+					usedDst = true
+					ptMaxLen = maxPT
+				}
+			}
 			var err error
-			plaintext, err = c.Open(payload[:0], hc.seq[:], payload, additionalData)
+			plaintext, err = c.Open(out, hc.seq[:], payload, additionalData)
 			if err != nil {
-				return nil, 0, alertBadRecordMAC
+				if usedDst {
+					clear(dst[:ptMaxLen])
+				}
+				return nil, 0, false, alertBadRecordMAC
 			}
 		case *prefixNonceAEAD:
 			// TLS 1.2 AES-GCM: explicitNonceLen == 8 (never used in TLS 1.3).
 			const explicitNonceLen = aeadNonceLength - noncePrefixLength
 			if len(payload) < explicitNonceLen {
-				return nil, 0, alertBadRecordMAC
+				return nil, 0, false, alertBadRecordMAC
 			}
 			nonce := payload[:explicitNonceLen]
 			payload = payload[explicitNonceLen:]
@@ -507,10 +542,21 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 			n := len(payload) - c.Overhead()
 			additionalData = append(additionalData, byte(n>>8), byte(n))
 
+			out := payload[:0]
+			if typ == recordTypeApplicationData && len(dst) > 0 {
+				if maxPT := n; maxPT >= 0 && len(dst) >= maxPT && !slicesOverlap(dst[:maxPT], record) {
+					out = dst[:0]
+					usedDst = true
+					ptMaxLen = maxPT
+				}
+			}
 			var err error
-			plaintext, err = c.Open(payload[:0], nonce, payload, additionalData)
+			plaintext, err = c.Open(out, nonce, payload, additionalData)
 			if err != nil {
-				return nil, 0, alertBadRecordMAC
+				if usedDst {
+					clear(dst[:ptMaxLen])
+				}
+				return nil, 0, false, alertBadRecordMAC
 			}
 		case cipher.Stream:
 			c.XORKeyStream(payload, payload)
@@ -522,7 +568,7 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 			}
 			minPayload := explicitNonceLen + roundUp(hc.mac.Size()+1, blockSize)
 			if len(payload)%blockSize != 0 || len(payload) < minPayload {
-				return nil, 0, alertBadRecordMAC
+				return nil, 0, false, alertBadRecordMAC
 			}
 
 			if explicitNonceLen > 0 {
@@ -544,13 +590,22 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 
 		if hc.version == VersionTLS13 {
 			if typ != recordTypeApplicationData {
-				return nil, 0, alertUnexpectedMessage
+				if usedDst {
+					clear(dst[:ptMaxLen])
+				}
+				return nil, 0, false, alertUnexpectedMessage
 			}
 			if len(plaintext) > maxPlaintext+1 {
-				return nil, 0, alertRecordOverflow
+				if usedDst {
+					clear(dst[:ptMaxLen])
+				}
+				return nil, 0, false, alertRecordOverflow
 			}
 			if len(plaintext) == 0 {
-				return nil, 0, alertUnexpectedMessage
+				if usedDst {
+					clear(dst[:ptMaxLen])
+				}
+				return nil, 0, false, alertUnexpectedMessage
 			}
 			// Remove padding and find the ContentType scanning from the end.
 			for i := len(plaintext) - 1; i >= 0; i-- {
@@ -560,8 +615,19 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 					break
 				}
 				if i == 0 {
-					return nil, 0, alertUnexpectedMessage
+					if usedDst {
+						clear(dst[:ptMaxLen])
+					}
+					return nil, 0, false, alertUnexpectedMessage
 				}
+			}
+			// Never expose TLS 1.3 non-application-data inner records (e.g.,
+			// NewSessionTicket or alerts) in the caller's Read buffer.
+			if usedDst && typ != recordTypeApplicationData {
+				copy(payload, plaintext)
+				clear(dst[:ptMaxLen])
+				plaintext = payload[:len(plaintext)]
+				usedDst = false
 			}
 		}
 	} else {
@@ -571,7 +637,7 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 	if hc.mac != nil {
 		macSize := hc.mac.Size()
 		if len(payload) < macSize {
-			return nil, 0, alertBadRecordMAC
+			return nil, 0, false, alertBadRecordMAC
 		}
 
 		n := len(payload) - macSize - paddingLen
@@ -590,14 +656,14 @@ func (hc *halfConn) decrypt(record []byte) ([]byte, recordType, error) {
 		// See also the logic at the end of extractPadding.
 		macAndPaddingGood := subtle.ConstantTimeCompare(localMAC, remoteMAC) & int(paddingGood)
 		if macAndPaddingGood != 1 {
-			return nil, 0, alertBadRecordMAC
+			return nil, 0, false, alertBadRecordMAC
 		}
 
 		plaintext = payload[:n]
 	}
 
 	hc.incSeq()
-	return plaintext, typ, nil
+	return plaintext, typ, usedDst, nil
 }
 
 // sliceForAppend extends the input slice by n bytes. head is the full extended
@@ -717,45 +783,45 @@ func (c *Conn) newRecordHeaderError(conn net.Conn, msg string) (err RecordHeader
 }
 
 func (c *Conn) readRecord() error {
-	return c.readRecordOrCCS(false)
+	_, err := c.readRecordOrCCSInto(false, nil)
+	return err
+}
+
+func (c *Conn) readRecordInto(dst []byte) (int, error) {
+	return c.readRecordOrCCSInto(false, dst)
 }
 
 func (c *Conn) readChangeCipherSpec() error {
-	return c.readRecordOrCCS(true)
+	_, err := c.readRecordOrCCSInto(true, nil)
+	return err
 }
 
-// readRecordOrCCS reads one or more TLS records from the connection and
-// updates the record layer state. Some invariants:
-//   - c.in must be locked
-//   - c.input must be empty
-//
-// During the handshake one and only one of the following will happen:
-//   - c.hand grows
-//   - c.in.changeCipherSpec is called
-//   - an error is returned
-//
-// After the handshake one and only one of the following will happen:
-//   - c.hand grows
-//   - c.input is set
-//   - an error is returned
-func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
+// readRecordOrCCSInto reads one or more TLS records from the connection and
+// updates the record layer state. When dst is non-empty and a complete
+// application_data record decrypts directly into dst, it returns (len, nil)
+// without populating c.input.
+func (c *Conn) readRecordOrCCSInto(expectChangeCipherSpec bool, dst []byte) (int, error) {
 	if c.in.err != nil {
-		return c.in.err
+		return 0, c.in.err
 	}
 	handshakeComplete := c.isHandshakeComplete.Load()
 
 	// This function modifies c.rawInput, which owns the c.input memory.
 	if c.input.Len() != 0 {
-		return c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with pending application data"))
+		return 0, c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with pending application data"))
 	}
 	c.input.Reset(nil)
 
 	if c.quic != nil {
-		return c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with QUIC transport"))
+		return 0, c.in.setErrorLocked(errors.New("tls: internal error: attempted to read record with QUIC transport"))
 	}
 
+	hdrMinCap := 1536
+	if !handshakeComplete && c.isClient {
+		hdrMinCap = 4096
+	}
 	// Read header, payload.
-	if err := c.readFromUntil(c.conn, recordHeaderLen); err != nil {
+	if err := c.readFromUntilMinCap(c.conn, recordHeaderLen, hdrMinCap); err != nil {
 		// RFC 8446, Section 6.1 suggests that EOF without an alertCloseNotify
 		// is an error, but popular web sites seem to do this, so we accept it
 		// if and only if at the record boundary.
@@ -765,7 +831,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		if e, ok := err.(net.Error); !ok || !e.Temporary() {
 			c.in.setErrorLocked(err)
 		}
-		return err
+		return 0, err
 	}
 	hdr := c.rawInput.Bytes()[:recordHeaderLen]
 	typ := recordType(hdr[0])
@@ -776,7 +842,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 	// an SSLv2 client.
 	if !handshakeComplete && typ == 0x80 {
 		c.sendAlert(alertProtocolVersion)
-		return c.in.setErrorLocked(c.newRecordHeaderError(nil, "unsupported SSLv2 handshake received"))
+		return 0, c.in.setErrorLocked(c.newRecordHeaderError(nil, "unsupported SSLv2 handshake received"))
 	}
 
 	vers := uint16(hdr[1])<<8 | uint16(hdr[2])
@@ -790,7 +856,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 	if c.haveVers && vers != expectedVers {
 		c.sendAlert(alertProtocolVersion)
 		msg := fmt.Sprintf("received record with version %x when expecting version %x", vers, expectedVers)
-		return c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
+		return 0, c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
 	}
 	if !c.haveVers {
 		// First message, be extra suspicious: this might not be a TLS
@@ -798,34 +864,44 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		// The current max version is 3.3 so if the version is >= 16.0,
 		// it's probably not real.
 		if (typ != recordTypeAlert && typ != recordTypeHandshake) || vers >= 0x1000 {
-			return c.in.setErrorLocked(c.newRecordHeaderError(c.conn, "first record does not look like a TLS handshake"))
+			return 0, c.in.setErrorLocked(c.newRecordHeaderError(c.conn, "first record does not look like a TLS handshake"))
 		}
 	}
 	if c.vers == VersionTLS13 && n > maxCiphertextTLS13 || n > maxCiphertext {
 		c.sendAlert(alertRecordOverflow)
 		msg := fmt.Sprintf("oversized record received with length %d", n)
-		return c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
+		return 0, c.in.setErrorLocked(c.newRecordHeaderError(nil, msg))
 	}
-	if err := c.readFromUntil(c.conn, recordHeaderLen+n); err != nil {
+	if err := c.readFromUntilMinCap(c.conn, recordHeaderLen+n, 0); err != nil {
 		if e, ok := err.(net.Error); !ok || !e.Temporary() {
 			c.in.setErrorLocked(err)
 		}
-		return err
+		return 0, err
 	}
 
 	// Process message.
 	record := c.rawInput.Next(recordHeaderLen + n)
-	data, typ, err := c.in.decrypt(record)
+	var directDst []byte
+	if handshakeComplete && !expectChangeCipherSpec {
+		directDst = dst
+	}
+	data, typ, usedDst, err := c.in.decryptInto(record, directDst)
 	if err != nil {
-		return c.in.setErrorLocked(c.sendAlert(err.(alert)))
+		return 0, c.in.setErrorLocked(c.sendAlert(err.(alert)))
 	}
 	if len(data) > maxPlaintext {
-		return c.in.setErrorLocked(c.sendAlert(alertRecordOverflow))
+		if usedDst {
+			clear(data)
+		}
+		return 0, c.in.setErrorLocked(c.sendAlert(alertRecordOverflow))
 	}
 
 	// Application Data messages are always protected.
 	if c.in.cipher == nil && typ == recordTypeApplicationData {
-		return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+		if usedDst {
+			clear(data)
+		}
+		return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 	}
 
 	if typ != recordTypeAlert && typ != recordTypeChangeCipherSpec && len(data) > 0 {
@@ -837,43 +913,49 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 
 	// Handshake messages MUST NOT be interleaved with other record types in TLS 1.3.
 	if c.vers == VersionTLS13 && typ != recordTypeHandshake && c.hand.Len() > 0 {
-		return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+		if usedDst {
+			clear(data)
+		}
+		return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 	}
 
 	switch typ {
 	default:
-		return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+		if usedDst {
+			clear(data)
+		}
+		return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 
 	case recordTypeAlert:
 		if c.quic != nil {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		if len(data) != 2 {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		if alert(data[1]) == alertCloseNotify {
-			return c.in.setErrorLocked(io.EOF)
+			return 0, c.in.setErrorLocked(io.EOF)
 		}
 		if c.vers == VersionTLS13 {
-			return c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(data[1])})
+			return 0, c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(data[1])})
 		}
 		switch data[0] {
 		case alertLevelWarning:
 			// Drop the record on the floor and retry.
-			return c.retryReadRecord(expectChangeCipherSpec)
+			return c.retryReadRecordInto(expectChangeCipherSpec, dst)
 		case alertLevelError:
-			return c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(data[1])})
+			return 0, c.in.setErrorLocked(&net.OpError{Op: "remote error", Err: alert(data[1])})
 		default:
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 
 	case recordTypeChangeCipherSpec:
 		if len(data) != 1 || data[0] != 1 {
-			return c.in.setErrorLocked(c.sendAlert(alertDecodeError))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertDecodeError))
 		}
 		// Handshake messages are not allowed to fragment across the CCS.
 		if c.hand.Len() > 0 {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		// In TLS 1.3, change_cipher_spec records are ignored until the
 		// Finished. See RFC 8446, Appendix D.4. Note that according to Section
@@ -881,23 +963,29 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 		// c.vers is still unset. That's not useful though and suspicious if the
 		// server then selects a lower protocol version, so don't allow that.
 		if c.vers == VersionTLS13 && !handshakeComplete {
-			return c.retryReadRecord(expectChangeCipherSpec)
+			return c.retryReadRecordInto(expectChangeCipherSpec, dst)
 		}
 		if !expectChangeCipherSpec {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		if err := c.in.changeCipherSpec(); err != nil {
-			return c.in.setErrorLocked(c.sendAlert(err.(alert)))
+			return 0, c.in.setErrorLocked(c.sendAlert(err.(alert)))
 		}
 
 	case recordTypeApplicationData:
 		if !handshakeComplete || expectChangeCipherSpec {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			if usedDst {
+				clear(data)
+			}
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		// Some OpenSSL servers send empty records in order to randomize the
 		// CBC IV. Ignore a limited number of empty records.
 		if len(data) == 0 {
-			return c.retryReadRecord(expectChangeCipherSpec)
+			return c.retryReadRecordInto(expectChangeCipherSpec, dst)
+		}
+		if usedDst {
+			return len(data), nil
 		}
 		// Note that data is owned by c.rawInput, following the Next call above,
 		// to avoid copying the plaintext. This is safe because c.rawInput is
@@ -906,33 +994,42 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 
 	case recordTypeHandshake:
 		if len(data) == 0 || expectChangeCipherSpec {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			return 0, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		c.hand.Write(data)
 	}
 
-	return nil
+	return 0, nil
 }
 
-// retryReadRecord recurs into readRecordOrCCS to drop a non-advancing record, like
+// retryReadRecordInto recurs into readRecordOrCCSInto to drop a non-advancing record, like
 // a warning alert, empty application_data, or a change_cipher_spec in TLS 1.3.
-func (c *Conn) retryReadRecord(expectChangeCipherSpec bool) error {
+func (c *Conn) retryReadRecordInto(expectChangeCipherSpec bool, dst []byte) (int, error) {
 	c.retryCount++
 	if c.retryCount > maxUselessRecords {
 		c.sendAlert(alertUnexpectedMessage)
-		return c.in.setErrorLocked(errors.New("tls: too many ignored records"))
+		return 0, c.in.setErrorLocked(errors.New("tls: too many ignored records"))
 	}
-	return c.readRecordOrCCS(expectChangeCipherSpec)
+	return c.readRecordOrCCSInto(expectChangeCipherSpec, dst)
 }
 
 // readFromUntil reads from r into c.rawInput until c.rawInput contains
 // at least n bytes or else returns an error.
 func (c *Conn) readFromUntil(r io.Reader, n int) error {
+	return c.readFromUntilMinCap(r, n, 0)
+}
+
+// readFromUntilMinCap is like readFromUntil, sizing initial allocations to at
+// least minCap bytes when growing an empty/undersized buffer.
+func (c *Conn) readFromUntilMinCap(r io.Reader, n, minCap int) error {
 	if c.buffersRecycled {
 		c.buffersRecycled = false
 	}
 	// Fast path: read directly into rawInput's backing array, no temp buffer.
 	if c.rawInputN != nil {
+		if minCap > n && c.rawInput.Len() < minCap {
+			c.rawInput.Grow(minCap - c.rawInput.Len())
+		}
 		if err := c.rawInputN.ReadFromN(r, n); err != nil {
 			if err == io.EOF {
 				return io.ErrUnexpectedEOF
@@ -949,10 +1046,11 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 	// There might be extra input waiting on the wire. Make a best effort
 	// attempt to fetch it so that it can be used in (*Conn).Read to
 	// "predict" closeNotify alerts.
-	c.rawInput.Grow(needs + bytes.MinRead)
+	growBy := max(needs+bytes.MinRead, minCap-c.rawInput.Len())
+	c.rawInput.Grow(growBy)
 
 	remaining := int64(needs)
-	buf := getBuf(min(needs+bytes.MinRead, 16384))
+	buf := getBuf(min(growBy, recordHeaderLen+maxCiphertextTLS13))
 	defer putBuf(buf)
 	for {
 		nn, err := r.Read(buf)
@@ -1534,7 +1632,10 @@ func (c *Conn) Write(b []byte) (int, error) {
 	}
 
 	n, err := c.writeRecordLocked(recordTypeApplicationData, b)
-	return n + m, c.out.setErrorLocked(err)
+	if err != nil {
+		return n + m, c.out.setErrorLocked(err)
+	}
+	return n + m, nil
 }
 
 // beginRenegotiation marks the handshake incomplete while checking that c.out
@@ -1691,9 +1792,15 @@ func (c *Conn) Read(b []byte) (int, error) {
 	c.in.Lock()
 	defer c.unlockRead()
 
+	var directN int
 	for c.input.Len() == 0 {
-		if err := c.readRecord(); err != nil {
+		var err error
+		directN, err = c.readRecordInto(b)
+		if err != nil {
 			return 0, err
+		}
+		if directN > 0 {
+			break
 		}
 		if c.hand.Len() > 0 {
 			for c.hand.Len() > 0 {
@@ -1707,7 +1814,10 @@ func (c *Conn) Read(b []byte) (int, error) {
 		}
 	}
 
-	n, _ := c.input.Read(b)
+	n := directN
+	if n == 0 {
+		n, _ = c.input.Read(b)
+	}
 
 	// If a close-notify alert is waiting, read it so that we can return (n,
 	// EOF) instead of (n, nil), to signal to the HTTP response reading
@@ -1935,6 +2045,9 @@ func (c *Conn) closeNotify() error {
 // bits. This limit can be overridden by setting tlsmaxrsasize in the GODEBUG
 // environment variable (e.g. GODEBUG=tlsmaxrsasize=4096).
 func (c *Conn) Handshake() error {
+	if c.isHandshakeComplete.Load() {
+		return nil
+	}
 	return c.HandshakeContext(context.Background())
 }
 
@@ -1949,6 +2062,9 @@ func (c *Conn) Handshake() error {
 // Most uses of this package need not call HandshakeContext explicitly: the
 // first [Conn.Read] or [Conn.Write] will call it automatically.
 func (c *Conn) HandshakeContext(ctx context.Context) error {
+	if c.isHandshakeComplete.Load() {
+		return nil
+	}
 	// Delegate to unexported method for named return
 	// without confusing documented signature.
 	return c.handshakeContext(ctx)

@@ -275,8 +275,19 @@ func (q *QUICConn) HandleData(level QUICEncryptionLevel, data []byte) error {
 	// The handshake goroutine has exited.
 	c.handshakeMutex.Lock()
 	defer c.handshakeMutex.Unlock()
-	c.hand.Write(c.quic.readbuf)
+	readbuf := c.quic.readbuf
 	c.quic.readbuf = nil
+	if q.conn.handshakeErr != nil {
+		q.conn.hand.Reset()
+		return quicError(q.conn.handshakeErr)
+	}
+	if c.closed.Load() {
+		q.conn.hand.Reset()
+		return quicError(errors.New("tls: connection closed"))
+	}
+	if len(readbuf) > 0 {
+		c.hand.Write(readbuf)
+	}
 	for q.conn.hand.Len() >= 4 && q.conn.handshakeErr == nil {
 		b := q.conn.hand.Bytes()
 		n := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
@@ -291,7 +302,7 @@ func (q *QUICConn) HandleData(level QUICEncryptionLevel, data []byte) error {
 			q.conn.handshakeErr = err
 		}
 	}
-	if q.conn.hand.Len() == 0 {
+	if q.conn.hand.Len() == 0 || q.conn.handshakeErr != nil {
 		q.conn.hand.Reset()
 	}
 	if q.conn.handshakeErr != nil {

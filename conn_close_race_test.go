@@ -65,7 +65,12 @@ func (b *testPooled) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 func (b *testPooled) Grow(n int) {
-	b.buf = append(b.buf, make([]byte, n)...)
+	if cap(b.buf)-len(b.buf) >= n {
+		return
+	}
+	newBuf := make([]byte, len(b.buf), len(b.buf)+n)
+	copy(newBuf, b.buf)
+	b.buf = newBuf
 }
 func (b *testPooled) Reset() {
 	// Count before publishing the flag so a reader that observes recycled
