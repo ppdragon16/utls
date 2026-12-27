@@ -1327,35 +1327,60 @@ func checkKeySize(n int) (max int, ok bool) {
 // verifyServerCertificate parses and verifies the provided chain, setting
 // c.verifiedChains and c.peerCertificates or sending the appropriate alert.
 func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
-	handles := globalCertCache.newCertHandles()
+	skipCertCache := c.config.InsecureSkipVerify && c.config.SessionTicketsDisabled
+	var handles *certHandles
 	committed := false
-	defer func() {
-		if !committed {
-			handles.release()
-			runtime.SetFinalizer(handles, nil)
-		}
-	}()
 	var certs []*x509.Certificate
-	if len(certificates) <= len(handles.certsBuf) {
-		certs = handles.certsBuf[:len(certificates)]
-	} else {
+	if skipCertCache {
+		// Unverified connections without session tickets (e.g. REALITY, which
+		// sends a fresh ephemeral Ed25519 cert per handshake) never hit
+		// globalCertCache and never share activeCertHandles with a SessionState,
+		// so skip cache locks, map churn, and finalizer registration.
 		certs = make([]*x509.Certificate, len(certificates))
-	}
-	for i, asn1Data := range certificates {
-		cert, err := globalCertCache.newCert(asn1Data)
-		if err != nil {
-			c.sendAlert(alertBadCertificate)
-			return errors.New("tls: failed to parse certificate from server: " + err.Error())
-		}
-		handles.addOwned(cert)
-		if cert.cert.PublicKeyAlgorithm == x509.RSA {
-			n := cert.cert.PublicKey.(*rsa.PublicKey).N.BitLen()
-			if max, ok := checkKeySize(n); !ok {
+		for i, asn1Data := range certificates {
+			cert, err := x509.ParseCertificate(bytes.Clone(asn1Data))
+			if err != nil {
 				c.sendAlert(alertBadCertificate)
-				return fmt.Errorf("tls: server sent certificate containing RSA key larger than %d bits", max)
+				return errors.New("tls: failed to parse certificate from server: " + err.Error())
 			}
+			if cert.PublicKeyAlgorithm == x509.RSA {
+				n := cert.PublicKey.(*rsa.PublicKey).N.BitLen()
+				if max, ok := checkKeySize(n); !ok {
+					c.sendAlert(alertBadCertificate)
+					return fmt.Errorf("tls: server sent certificate containing RSA key larger than %d bits", max)
+				}
+			}
+			certs[i] = cert
 		}
-		certs[i] = cert.cert
+	} else {
+		handles = globalCertCache.newCertHandles()
+		defer func() {
+			if !committed {
+				handles.release()
+				runtime.SetFinalizer(handles, nil)
+			}
+		}()
+		if len(certificates) <= len(handles.certsBuf) {
+			certs = handles.certsBuf[:len(certificates)]
+		} else {
+			certs = make([]*x509.Certificate, len(certificates))
+		}
+		for i, asn1Data := range certificates {
+			cert, err := globalCertCache.newCert(asn1Data)
+			if err != nil {
+				c.sendAlert(alertBadCertificate)
+				return errors.New("tls: failed to parse certificate from server: " + err.Error())
+			}
+			handles.addOwned(cert)
+			if cert.cert.PublicKeyAlgorithm == x509.RSA {
+				n := cert.cert.PublicKey.(*rsa.PublicKey).N.BitLen()
+				if max, ok := checkKeySize(n); !ok {
+					c.sendAlert(alertBadCertificate)
+					return fmt.Errorf("tls: server sent certificate containing RSA key larger than %d bits", max)
+				}
+			}
+			certs[i] = cert.cert
+		}
 	}
 
 	c.peerCertificates = certs
@@ -1447,8 +1472,10 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 		return fmt.Errorf("tls: server's certificate contains an unsupported type of public key: %T", certs[0].PublicKey)
 	}
 
-	c.activeCertHandles = handles
-	committed = true
+	if !skipCertCache {
+		c.activeCertHandles = handles
+		committed = true
+	}
 
 	if c.config.VerifyPeerCertificate != nil && !echRejected {
 		if err := c.config.VerifyPeerCertificate(certificates, c.verifiedChains); err != nil {

@@ -124,6 +124,58 @@ func TestCertCacheNoLeakOnOversizedRSA(t *testing.T) {
 	}
 }
 
+func TestCertCacheBypassWhenSkipVerifyAndTicketsDisabled(t *testing.T) {
+	p, _ := pem.Decode([]byte(rsaCertPEM))
+	if p == nil {
+		t.Fatal("failed to decode rsaCertPEM")
+	}
+
+	// Ensure clean baseline for this test cert.
+	key := string(p.Bytes)
+	if _, ok := globalCertCache.Load(key); ok {
+		t.Fatalf("test cert unexpectedly already in globalCertCache")
+	}
+
+	// Both InsecureSkipVerify and SessionTicketsDisabled: bypass globalCertCache.
+	cBypass := &Conn{
+		conn: &discardConn{},
+		config: &Config{
+			InsecureSkipVerify:     true,
+			SessionTicketsDisabled: true,
+		},
+	}
+	if err := cBypass.verifyServerCertificate([][]byte{p.Bytes}); err != nil {
+		t.Fatalf("verifyServerCertificate bypass: %v", err)
+	}
+	if len(cBypass.peerCertificates) != 1 || cBypass.activeCertHandles != nil {
+		t.Fatalf("unexpected bypass state: peers=%d handles=%v", len(cBypass.peerCertificates), cBypass.activeCertHandles)
+	}
+	if _, ok := globalCertCache.Load(key); ok {
+		t.Fatal("bypassed cert unexpectedly inserted into globalCertCache")
+	}
+
+	// Only InsecureSkipVerify (tickets enabled): still uses globalCertCache.
+	cCached := &Conn{
+		conn: &discardConn{},
+		config: &Config{
+			InsecureSkipVerify:     true,
+			SessionTicketsDisabled: false,
+		},
+	}
+	if err := cCached.verifyServerCertificate([][]byte{p.Bytes}); err != nil {
+		t.Fatalf("verifyServerCertificate cached: %v", err)
+	}
+	if cCached.activeCertHandles == nil {
+		t.Fatal("expected activeCertHandles when SessionTicketsDisabled is false")
+	}
+	if _, ok := globalCertCache.Load(key); !ok {
+		t.Fatal("expected cert to be cached when SessionTicketsDisabled is false")
+	}
+	cCached.activeCertHandles.release()
+	runtime.SetFinalizer(cCached.activeCertHandles, nil)
+	cCached.activeCertHandles = nil
+}
+
 func TestCertCacheEvictCompareAndDelete(t *testing.T) {
 	cc := certCache{}
 	p, _ := pem.Decode([]byte(rsaCertPEM))
