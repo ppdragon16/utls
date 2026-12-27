@@ -227,7 +227,7 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 				keyShareData = getBuf(mlkem.EncapsulationKeySize768 + x25519PublicKeySize)
 				pooledKSBuf = keyShareData
 			} else if c.utls.sessionController != nil && c.utls.sessionController.uconnRef != nil {
-				keyShareData = c.utls.sessionController.uconnRef.mlkemKeyShareBuf[:]
+				keyShareData = c.utls.sessionController.uconnRef.acquireMLKEMKeyShareBuf()
 			} else {
 				keyShareData = make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
 			}

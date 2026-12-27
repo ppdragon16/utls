@@ -330,3 +330,48 @@ func TestCacheLinePaddingLayout(t *testing.T) {
 		t.Fatalf("Conn read/write fields not separated by cache line: closed@%d out@%d", readOff, writeOff)
 	}
 }
+
+func TestUConnSizeAndPostHandshakeRelease(t *testing.T) {
+	if sz := unsafe.Sizeof(UConn{}); sz >= 3600 {
+		t.Fatalf("sizeof(UConn) = %d, want < 3600", sz)
+	} else {
+		t.Logf("sizeof(UConn) = %d bytes", sz)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srv := Server(c1, testConfig.Clone())
+	cli := UClient(c2, &Config{ServerName: "example.com", InsecureSkipVerify: true}, HelloChrome_133)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Handshake()
+	}()
+	if err := cli.Handshake(); err != nil {
+		t.Fatalf("cli.Handshake: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("srv.Handshake: %v", err)
+	}
+
+	if cli.clientHelloSpec != nil {
+		t.Fatal("clientHelloSpec not cleared after TLS 1.3 handshake")
+	}
+	if cli.Extensions != nil {
+		t.Fatal("Extensions not cleared after TLS 1.3 handshake")
+	}
+	if cli.mlkemKeyShare != nil {
+		t.Fatal("mlkemKeyShare not released after TLS 1.3 handshake")
+	}
+	if cli.privateHello != nil {
+		t.Fatal("privateHello scratch not released after TLS 1.3 handshake")
+	}
+	if cli.HandshakeState.Hello.cachedPrivateHello != nil {
+		t.Fatal("Hello.cachedPrivateHello not cleared after TLS 1.3 handshake")
+	}
+	if cli.HandshakeState.Hello.CipherSuites != nil || cli.HandshakeState.Hello.KeyShares != nil {
+		t.Fatal("Hello preset slices not cleared after TLS 1.3 handshake")
+	}
+}

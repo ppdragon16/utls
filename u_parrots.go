@@ -2977,9 +2977,6 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 
 	if ownSlices {
 		hello.CipherSuites = p.CipherSuites
-	} else if len(p.CipherSuites) <= len(uconn.cipherSuitesBuf) {
-		hello.CipherSuites = uconn.cipherSuitesBuf[:len(p.CipherSuites)]
-		copy(hello.CipherSuites, p.CipherSuites)
 	} else {
 		hello.CipherSuites = make([]uint16, len(p.CipherSuites))
 		copy(hello.CipherSuites, p.CipherSuites)
@@ -2992,9 +2989,6 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 
 	if ownSlices {
 		uconn.Extensions = p.Extensions
-	} else if len(p.Extensions) <= len(uconn.extensionsBuf) {
-		uconn.Extensions = uconn.extensionsBuf[:len(p.Extensions)]
-		copy(uconn.Extensions, p.Extensions)
 	} else {
 		uconn.Extensions = make([]TLSExtension, len(p.Extensions))
 		copy(uconn.Extensions, p.Extensions)
@@ -3061,7 +3055,7 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 
 					var keyShareData []byte
 					if uconn.HandshakeState.State13.KeyShareKeys.Mlkem == nil {
-						keyShareData = uconn.mlkemKeyShareBuf[:]
+						keyShareData = uconn.acquireMLKEMKeyShareBuf()
 						uconn.HandshakeState.State13.KeyShareKeys.mlkemGroup = curveID
 						uconn.HandshakeState.State13.KeyShareKeys.Mlkem = mlkemKey
 						uconn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe = ecdheKey

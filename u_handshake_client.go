@@ -529,7 +529,7 @@ func (c *Conn) makeClientHelloForApplyPreset(dst *PubClientHelloMsg, hasCurvesEx
 // and performs client TLS handshake with that state
 func (c *UConn) clientHandshake(ctx context.Context) (err error) {
 	// [uTLS section begins]
-	hello := c.HandshakeState.Hello.copyToPrivate(&c.privateHelloVal, c.privateKeySharesVal[:])
+	hello := c.copyHelloToPrivate()
 	ech := c.echCtx
 	defer func() {
 		if c.HandshakeState.Hello != nil {

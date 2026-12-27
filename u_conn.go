@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"unsafe"
 
 	"github.com/refraction-networking/utls/internal/fips140tls"
 	"github.com/refraction-networking/utls/internal/hkdf"
@@ -61,29 +62,33 @@ type UConn struct {
 	// echCtx is the echContex returned by makeClientHello()
 	echCtx *echClientContext
 
-	// rawHelloMu guards rawHelloBuf, inHandshake, and helloClosed so
+	// rawHelloMu guards rawHelloBuf, mlkemKeyShare, privateHello, inHandshake, and helloClosed so
 	// MarshalClientHelloNoECH's pooled ClientHello buffer is never double-put,
 	// freed while clientHandshake is reading hello.original, or confused with a
 	// non-pooled Hello.Raw (such as HelloGolang's).
-	rawHelloMu  sync.Mutex
-	rawHelloBuf []byte
-	inHandshake bool
-	helloClosed bool
+	rawHelloMu    sync.Mutex
+	rawHelloBuf   []byte
+	mlkemKeyShare []byte
+	privateHello  *privateHelloScratch
+	inHandshake   bool
+	helloClosed   bool
 
 	// Embedded backing storage for 1:1 per-UConn structs to avoid separate heap allocations.
-	connVal             Conn
-	helloVal            PubClientHelloMsg
-	privateHelloVal     clientHelloMsg
-	privateKeySharesVal [4]keyShare
-	serverHelloVal      PubServerHelloMsg
-	suite13Val          PubCipherSuiteTLS13
-	sessionCtrlVal      sessionController
-	keyShareKeysVal     KeySharePrivateKeys
-	randBuf             [64 + 2*ssl_grease_last_index]byte
-	mlkemKeyShareBuf    [mlkem.EncapsulationKeySize768 + x25519PublicKeySize]byte
-	cipherSuitesBuf     [32]uint16
-	extensionsBuf       [24]TLSExtension
+	connVal         Conn
+	helloVal        PubClientHelloMsg
+	serverHelloVal  PubServerHelloMsg
+	suite13Val      PubCipherSuiteTLS13
+	sessionCtrlVal  sessionController
+	keyShareKeysVal KeySharePrivateKeys
+	randBuf         [64 + 2*ssl_grease_last_index]byte
 }
+
+type privateHelloScratch struct {
+	hello     clientHelloMsg
+	keyShares [4]keyShare
+}
+
+var privateHelloScratchPool sync.Pool
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
 // Config CAN be nil, but make sure to eventually specify ServerName.
@@ -235,7 +240,7 @@ func (uconn *UConn) uLoadSession() error {
 		if psk, isFake := uconn.sessionController.pskExtension.(*FakePreSharedKeyExtension); isFake && psk.IsInitialized() {
 			return nil
 		}
-		hello := uconn.HandshakeState.Hello.copyToPrivate(&uconn.privateHelloVal, uconn.privateKeySharesVal[:])
+		hello := uconn.copyHelloToPrivate()
 		uconn.sessionController.utlsAboutToLoadSession()
 		session, earlySecret, binderKey, err := uconn.loadSession(hello)
 		if session == nil || err != nil {
@@ -380,8 +385,9 @@ func (c *Conn) owningUConn() *UConn {
 	return nil
 }
 
-// clearPostHandshakeState releases ephemeral key share private keys and ECH
-// context once a handshake finishes (whether it succeeded or failed).
+// clearPostHandshakeState releases ephemeral key share private keys, pooled
+// handshake scratch buffers, ECH context, and (when renegotiation cannot run)
+// preset ClientHello references once a handshake finishes.
 func (c *UConn) clearPostHandshakeState() {
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
@@ -392,7 +398,33 @@ func (c *UConn) clearPostHandshakeState() {
 	}
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
+	c.clientHelloSpec = nil
+	c.releasePrivateHelloScratch()
 	c.releaseECHCtx()
+
+	if c.vers == VersionTLS13 || c.config == nil || c.config.Renegotiation == RenegotiateNever || c.handshakeErr != nil {
+		c.releaseMLKEMKeyShareBuf()
+		c.Extensions = nil
+		c.ech = nil
+		c.certCompressionAlgs = nil
+		if c.sessionController != nil {
+			c.sessionController.sessionTicketExt = nil
+			c.sessionController.pskExtension = nil
+		}
+		if h := c.HandshakeState.Hello; h != nil {
+			h.CipherSuites = nil
+			h.CompressionMethods = nil
+			h.SupportedCurves = nil
+			h.SupportedPoints = nil
+			h.AlpnProtocols = nil
+			h.SupportedSignatureAlgorithms = nil
+			h.SupportedSignatureAlgorithmsCert = nil
+			h.SupportedVersions = nil
+			h.KeyShares = nil
+			h.PskModes = nil
+			h.cachedPrivateHello = nil
+		}
+	}
 }
 
 // Handshake runs the client handshake using given clientHandshakeState
@@ -932,22 +964,138 @@ func (uconn *UConn) releaseECHCtx() {
 	}
 }
 
+func (uconn *UConn) acquireMLKEMKeyShareBuf() []byte {
+	const size = mlkem.EncapsulationKeySize768 + x25519PublicKeySize
+	uconn.rawHelloMu.Lock()
+	buf := uconn.mlkemKeyShare
+	if len(buf) < size {
+		buf = getBuf(size)
+		uconn.mlkemKeyShare = buf
+	}
+	uconn.rawHelloMu.Unlock()
+	return buf[:size]
+}
+
+func (uconn *UConn) takeMLKEMKeyShareBufLocked() []byte {
+	buf := uconn.mlkemKeyShare
+	uconn.mlkemKeyShare = nil
+	if len(buf) == 0 {
+		return nil
+	}
+	bStart := uintptr(unsafe.Pointer(&buf[0]))
+	bEnd := bStart + uintptr(cap(buf))
+	overlaps := func(s []byte) bool {
+		if len(s) == 0 {
+			return false
+		}
+		p := uintptr(unsafe.Pointer(&s[0]))
+		return p >= bStart && p < bEnd
+	}
+	if h := uconn.HandshakeState.Hello; h != nil {
+		for i := range h.KeyShares {
+			if overlaps(h.KeyShares[i].Data) {
+				h.KeyShares[i].Data = nil
+			}
+		}
+		if cached := h.cachedPrivateHello; cached != nil {
+			for i := range cached.keyShares {
+				if overlaps(cached.keyShares[i].data) {
+					cached.keyShares[i].data = nil
+				}
+			}
+		}
+	}
+	for _, ext := range uconn.Extensions {
+		if ksExt, ok := ext.(*KeyShareExtension); ok {
+			for i := range ksExt.KeyShares {
+				if overlaps(ksExt.KeyShares[i].Data) {
+					ksExt.KeyShares[i].Data = nil
+				}
+			}
+		}
+	}
+	if uconn.privateHello != nil {
+		for i := range uconn.privateHello.hello.keyShares {
+			if overlaps(uconn.privateHello.hello.keyShares[i].data) {
+				uconn.privateHello.hello.keyShares[i].data = nil
+			}
+		}
+	}
+	return buf
+}
+
+func (uconn *UConn) releaseMLKEMKeyShareBuf() {
+	uconn.rawHelloMu.Lock()
+	buf := uconn.takeMLKEMKeyShareBufLocked()
+	uconn.rawHelloMu.Unlock()
+	if buf != nil {
+		putBuf(buf)
+	}
+}
+
+func (uconn *UConn) copyHelloToPrivate() *clientHelloMsg {
+	uconn.rawHelloMu.Lock()
+	s := uconn.privateHello
+	if s == nil {
+		if v := privateHelloScratchPool.Get(); v != nil {
+			s = v.(*privateHelloScratch)
+		} else {
+			s = &privateHelloScratch{}
+		}
+		uconn.privateHello = s
+	}
+	hello := uconn.HandshakeState.Hello.copyToPrivate(&s.hello, s.keyShares[:])
+	uconn.rawHelloMu.Unlock()
+	return hello
+}
+
+func (uconn *UConn) takePrivateHelloLocked() *privateHelloScratch {
+	s := uconn.privateHello
+	uconn.privateHello = nil
+	if s != nil && uconn.HandshakeState.Hello != nil &&
+		uconn.HandshakeState.Hello.cachedPrivateHello == &s.hello {
+		uconn.HandshakeState.Hello.cachedPrivateHello = nil
+	}
+	return s
+}
+
+func (uconn *UConn) releasePrivateHelloScratch() {
+	uconn.rawHelloMu.Lock()
+	s := uconn.takePrivateHelloLocked()
+	uconn.rawHelloMu.Unlock()
+	if s != nil {
+		*s = privateHelloScratch{}
+		privateHelloScratchPool.Put(s)
+	}
+}
+
 func (uconn *UConn) enterHandshake() func() {
 	uconn.rawHelloMu.Lock()
 	uconn.inHandshake = true
 	uconn.rawHelloMu.Unlock()
 	return func() {
 		var buf []byte
+		var ksBuf []byte
+		var priv *privateHelloScratch
 		var ech *echClientContext
 		uconn.rawHelloMu.Lock()
 		uconn.inHandshake = false
 		if uconn.helloClosed {
 			buf = uconn.takeRawHelloBufLocked()
+			ksBuf = uconn.takeMLKEMKeyShareBufLocked()
+			priv = uconn.takePrivateHelloLocked()
 			ech = uconn.takeECHCtxLocked()
 		}
 		uconn.rawHelloMu.Unlock()
 		if buf != nil {
 			putBuf(buf)
+		}
+		if ksBuf != nil {
+			putBuf(ksBuf)
+		}
+		if priv != nil {
+			*priv = privateHelloScratch{}
+			privateHelloScratchPool.Put(priv)
 		}
 		if ech != nil {
 			ech.releaseEncodedInner()
@@ -958,16 +1106,27 @@ func (uconn *UConn) enterHandshake() func() {
 func (uconn *UConn) Close() error {
 	err := uconn.Conn.Close()
 	var buf []byte
+	var ksBuf []byte
+	var priv *privateHelloScratch
 	var ech *echClientContext
 	uconn.rawHelloMu.Lock()
 	uconn.helloClosed = true
 	if !uconn.inHandshake {
 		buf = uconn.takeRawHelloBufLocked()
+		ksBuf = uconn.takeMLKEMKeyShareBufLocked()
+		priv = uconn.takePrivateHelloLocked()
 		ech = uconn.takeECHCtxLocked()
 	}
 	uconn.rawHelloMu.Unlock()
 	if buf != nil {
 		putBuf(buf)
+	}
+	if ksBuf != nil {
+		putBuf(ksBuf)
+	}
+	if priv != nil {
+		*priv = privateHelloScratch{}
+		privateHelloScratchPool.Put(priv)
 	}
 	if ech != nil {
 		ech.releaseEncodedInner()
