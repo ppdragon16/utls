@@ -467,6 +467,7 @@ func computeAndUpdateOuterECHExtension(outer, inner *clientHelloMsg, ech *echCli
 		return err
 	}
 	outer.encryptedClientHello = outerECHExt
+	outer.original = nil
 	outerBuf := getBuf(512)[:0]
 	ob := cryptobyte.NewBuilder(outerBuf)
 	err = outer.marshalTo(ob)

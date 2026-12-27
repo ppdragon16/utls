@@ -596,6 +596,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		// they can be properly decompressed by the server.
 		hs.hello.keyShares = hello.keyShares
 		hs.hello.cookie = hello.cookie
+		hs.hello.original = nil
 		hs.echContext.innerHello = hello
 		if hs.uconn != nil && hs.uconn.clientHelloBuildStatus == BuildByUtls {
 			if err := hs.uconn.computeAndUpdateOuterECHExtension(hs.echContext.innerHello, hs.echContext, false); err != nil {
