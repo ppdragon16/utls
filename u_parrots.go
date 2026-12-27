@@ -6,12 +6,15 @@ package tls
 
 import (
 	"cmp"
+	"crypto/hkdf"
 	"crypto/mlkem"
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	randv2 "math/rand/v2"
 	"slices"
 
@@ -2974,6 +2977,9 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 
 	if ownSlices {
 		hello.CipherSuites = p.CipherSuites
+	} else if len(p.CipherSuites) <= len(uconn.cipherSuitesBuf) {
+		hello.CipherSuites = uconn.cipherSuitesBuf[:len(p.CipherSuites)]
+		copy(hello.CipherSuites, p.CipherSuites)
 	} else {
 		hello.CipherSuites = make([]uint16, len(p.CipherSuites))
 		copy(hello.CipherSuites, p.CipherSuites)
@@ -2986,6 +2992,9 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 
 	if ownSlices {
 		uconn.Extensions = p.Extensions
+	} else if len(p.Extensions) <= len(uconn.extensionsBuf) {
+		uconn.Extensions = uconn.extensionsBuf[:len(p.Extensions)]
+		copy(uconn.Extensions, p.Extensions)
 	} else {
 		uconn.Extensions = make([]TLSExtension, len(p.Extensions))
 		copy(uconn.Extensions, p.Extensions)
@@ -3084,9 +3093,11 @@ func (uconn *UConn) applyPreset(p *ClientHelloSpec, ownSlices bool) error {
 						uconn.HandshakeState.State13.KeyShareKeys.Ecdhe = ecdheKey
 						preferredCurveIsSet = true
 					} else {
-						uconn.HandshakeState.State13.KeyShareKeys.extraEcdhe = append(
-							uconn.HandshakeState.State13.KeyShareKeys.extraEcdhe, ecdheKey,
-						)
+						ksk := uconn.HandshakeState.State13.KeyShareKeys
+						if ksk.extraEcdhe == nil {
+							ksk.extraEcdhe = ksk.extraEcdheBuf[:0]
+						}
+						ksk.extraEcdhe = append(ksk.extraEcdhe, ecdheKey)
 					}
 				}
 			}
@@ -3226,7 +3237,7 @@ func generateRandomizedSpec(
 	ems := ExtendedMasterSecretExtension{}
 	points := SupportedPointsExtension{SupportedPoints: []byte{pointFormatUncompressed}}
 
-	curveIDs := []CurveID{}
+	curveIDs := make([]CurveID, 0, 5)
 	hasMLKEM := false
 	if r.FlipWeightedCoin(id.Weights.CurveIDs_Append_X25519) && p.TLSVersMax == VersionTLS13 {
 		curveIDs = append(curveIDs, X25519MLKEM768)
@@ -3245,13 +3256,14 @@ func generateRandomizedSpec(
 	padding := UtlsPaddingExtension{GetPaddingLen: BoringPaddingStyle}
 	reneg := RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient}
 
-	p.Extensions = []TLSExtension{
+	p.Extensions = make([]TLSExtension, 0, 14)
+	p.Extensions = append(p.Extensions,
 		&sni,
 		&sessionTicket,
 		&sigAndHash,
 		&points,
 		&curves,
-	}
+	)
 
 	if WithALPN {
 		if len(nextProtos) == 0 {
@@ -3305,16 +3317,22 @@ func generateRandomizedSpec(
 		// ALPS is a draft specification at this time, but appears in
 		// Chrome/BoringSSL.
 		if WithALPN {
-
 			// ALPS is a new addition to generateRandomizedSpec. Use a salted
 			// seed to create a new, independent PRNG, so that a seed used
 			// with the previous version of generateRandomizedSpec will
 			// produce the exact same spec as long as ALPS isn't selected.
-			r, err := newPRNGWithSaltedSeed(id.Seed, "ALPS")
+			derived, err := hkdf.Key(sha3.New256, id.Seed[:], []byte("ALPS"), "", PRNGSeedLength)
 			if err != nil {
 				return p, err
 			}
-			if r.FlipWeightedCoin(id.Weights.Extensions_Append_ALPS) {
+			var rand8 [8]byte
+			copy(rand8[:], sha3.SumSHAKE256(derived, 8))
+			v := int64(binary.BigEndian.Uint64(rand8[:]) & (1<<63 - 1))
+			w := id.Weights.Extensions_Append_ALPS
+			if w > 1.0 {
+				w = 1.0
+			}
+			if float64(v)/float64(math.MaxInt64) > 1.0-w {
 				// As with the ALPN case above, default to something popular
 				// (unlike ALPN, ALPS can't yet be specified in uconn.config).
 				alps := &ApplicationSettingsExtension{SupportedProtocols: []string{"h2"}}
@@ -3361,7 +3379,18 @@ func shuffledCiphers(r *prng) ([]uint16, error) {
 	} else {
 		ciphers = make([]sortableCipher, len(cipherSuites))
 	}
-	perm := r.Perm(len(cipherSuites))
+	var permBuf [32]int
+	var perm []int
+	if len(cipherSuites) <= len(permBuf) {
+		perm = permBuf[:len(cipherSuites)]
+		for i := range perm {
+			j := r.Intn(i + 1)
+			perm[i] = perm[j]
+			perm[j] = i
+		}
+	} else {
+		perm = r.Perm(len(cipherSuites))
+	}
 	for i, suite := range cipherSuites {
 		ciphers[i] = sortableCipher{
 			suite:      suite.id,

@@ -404,6 +404,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 
 	if hs.serverHello.cookie != nil {
 		hello.cookie = hs.serverHello.cookie
+		hello.original = nil
 	}
 
 	if hs.serverHello.serverShare.group != 0 {
@@ -415,6 +416,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	// a group we advertised but did not send a key share for, and send a key
 	// share for it this time.
 	if curveID := hs.serverHello.selectedGroup; curveID != 0 {
+		hello.original = nil
 		if isGREASEUint16(uint16(curveID)) || !slices.Contains(hello.supportedCurves, curveID) {
 			c.sendAlert(alertIllegalParameter)
 			return errors.New("tls: server selected unsupported group")

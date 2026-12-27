@@ -81,6 +81,8 @@ type UConn struct {
 	keyShareKeysVal     KeySharePrivateKeys
 	randBuf             [64 + 2*ssl_grease_last_index]byte
 	mlkemKeyShareBuf    [mlkem.EncapsulationKeySize768 + x25519PublicKeySize]byte
+	cipherSuitesBuf     [32]uint16
+	extensionsBuf       [24]TLSExtension
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -1256,7 +1258,35 @@ func (c *Conn) appendEffectiveSupportedVersions(dst []uint16, isClient bool) []u
 	return dst
 }
 
+var (
+	supportedVersionsTLS13Only  = []uint16{VersionTLS13}
+	supportedVersionsTLS13And12 = []uint16{VersionTLS13, VersionTLS12}
+	supportedVersionsTLS12Only  = []uint16{VersionTLS12}
+	supportedVersionsTLS13To10  = []uint16{VersionTLS13, VersionTLS12, VersionTLS11, VersionTLS10}
+	supportedVersionsTLS12To10  = []uint16{VersionTLS12, VersionTLS11, VersionTLS10}
+)
+
 func (c *Conn) effectiveSupportedVersions(isClient bool) []uint16 {
+	if c.quic != nil || c.utls.sessionController == nil {
+		var buf [4]uint16
+		vs := c.appendEffectiveSupportedVersions(buf[:0], isClient)
+		if slices.Equal(vs, supportedVersionsTLS13Only) {
+			return supportedVersionsTLS13Only
+		}
+		if slices.Equal(vs, supportedVersionsTLS13And12) {
+			return supportedVersionsTLS13And12
+		}
+		if slices.Equal(vs, supportedVersionsTLS12Only) {
+			return supportedVersionsTLS12Only
+		}
+		if slices.Equal(vs, supportedVersionsTLS13To10) {
+			return supportedVersionsTLS13To10
+		}
+		if slices.Equal(vs, supportedVersionsTLS12To10) {
+			return supportedVersionsTLS12To10
+		}
+		return slices.Clone(vs)
+	}
 	return c.appendEffectiveSupportedVersions(make([]uint16, 0, len(supportedVersions)), isClient)
 }
 

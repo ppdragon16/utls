@@ -165,7 +165,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 					exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 						exts.AddUint8(0) // name_type = host_name
 						exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
-							exts.AddBytes([]byte(m.serverName))
+							exts.AddString(m.serverName)
 						})
 					})
 				})
@@ -304,7 +304,7 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExtsTo(b *cryptobyte.Builder, ech
 						exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 							for _, proto := range m.alpnProtocols {
 								exts.AddUint8LengthPrefixed(func(exts *cryptobyte.Builder) {
-									exts.AddBytes([]byte(proto))
+									exts.AddString(proto)
 								})
 							}
 						})
@@ -1121,7 +1121,7 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
 				proto.Empty() || !protoList.Empty() {
 				return false
 			}
-			m.alpnProtocol = string(proto)
+			m.alpnProtocol = internALPN(proto)
 		case extensionSCT:
 			var sctList cryptobyte.String
 			if !extData.ReadUint16LengthPrefixed(&sctList) || sctList.Empty() {
@@ -1286,7 +1286,7 @@ func (m *encryptedExtensionsMsg) unmarshal(data []byte) bool {
 				proto.Empty() || !protoList.Empty() {
 				return false
 			}
-			m.alpnProtocol = string(proto)
+			m.alpnProtocol = internALPN(proto)
 		case extensionQUICTransportParameters:
 			m.quicTransportParameters = make([]byte, len(extData))
 			if !extData.CopyBytes(m.quicTransportParameters) {
@@ -1694,9 +1694,27 @@ func (m *certificateMsg) unmarshal(data []byte) bool {
 	return true
 }
 
+func internALPN(b []byte) string {
+	switch string(b) {
+	case "h2":
+		return "h2"
+	case "http/1.1":
+		return "http/1.1"
+	case "h3":
+		return "h3"
+	case "h3-29":
+		return "h3-29"
+	case "spdy/3.1":
+		return "spdy/3.1"
+	default:
+		return string(b)
+	}
+}
+
 type certificateMsgTLS13 struct {
 	original     []byte
 	certificate  Certificate
+	certBuf      [4][]byte
 	ocspStapling bool
 	scts         bool
 }
@@ -1786,6 +1804,7 @@ func marshalCertificate(b *cryptobyte.Builder, certificate Certificate) {
 
 func (m *certificateMsgTLS13) unmarshal(data []byte) bool {
 	*m = certificateMsgTLS13{original: data}
+	m.certificate.Certificate = m.certBuf[:0]
 	s := cryptobyte.String(data)
 
 	var context cryptobyte.String
@@ -1806,6 +1825,9 @@ func unmarshalCertificate(s *cryptobyte.String, certificate *Certificate) bool {
 	var certList cryptobyte.String
 	if !s.ReadUint24LengthPrefixed(&certList) {
 		return false
+	}
+	if !certList.Empty() && certificate.Certificate == nil {
+		certificate.Certificate = make([][]byte, 0, 4)
 	}
 	for !certList.Empty() {
 		var cert []byte
@@ -1839,6 +1861,9 @@ func unmarshalCertificate(s *cryptobyte.String, certificate *Certificate) bool {
 				var sctList cryptobyte.String
 				if !extData.ReadUint16LengthPrefixed(&sctList) || sctList.Empty() {
 					return false
+				}
+				if certificate.SignedCertificateTimestamps == nil {
+					certificate.SignedCertificateTimestamps = make([][]byte, 0, 3)
 				}
 				for !sctList.Empty() {
 					var sct []byte

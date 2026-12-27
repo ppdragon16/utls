@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"golang.org/x/sys/cpu"
 )
@@ -104,6 +105,7 @@ type certHandles struct {
 	cache    *certCache
 	entries  []*cacheEntry
 	inline   [4]*cacheEntry
+	certsBuf [4]*x509.Certificate
 	released bool
 }
 
@@ -185,7 +187,9 @@ func (cc *certCache) newCert(der []byte) (*cacheEntry, error) {
 		s.mu.Unlock()
 		return existing, nil
 	}
-	s.entries[string(der)] = entry
+	// Key the map directly by cert.Raw (already cloned above and immutable for
+	// the entry's lifetime) to avoid a second ~4.5 KiB string copy.
+	s.entries[unsafe.String(unsafe.SliceData(cert.Raw), len(cert.Raw))] = entry
 	s.mu.Unlock()
 	return entry, nil
 }

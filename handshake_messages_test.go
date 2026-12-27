@@ -104,6 +104,10 @@ func TestMarshalUnmarshal(t *testing.T) {
 					t.original = nil // [UTLS]
 				case *certificateMsgTLS13:
 					t.original = nil
+					if len(t.certificate.Certificate) > 0 {
+						t.certificate.Certificate = append([][]byte(nil), t.certificate.Certificate...)
+					}
+					t.certBuf = [4][]byte{}
 				case *certificateVerifyMsg:
 					t.original = nil
 				case *finishedMsg:

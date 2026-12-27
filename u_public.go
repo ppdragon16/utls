@@ -828,13 +828,14 @@ func (kpk *kemPrivateKey) ToPublic() *KemPrivateKey {
 }
 
 type KeySharePrivateKeys struct {
-	CurveID    CurveID
-	Ecdhe      *ecdh.PrivateKey
-	extraEcdhe []*ecdh.PrivateKey
-	mlkemGroup CurveID
-	Mlkem      *mlkem.DecapsulationKey768
-	MlkemEcdhe *ecdh.PrivateKey
-	extraMlkem []hybridKeyShareKey
+	CurveID       CurveID
+	Ecdhe         *ecdh.PrivateKey
+	extraEcdhe    []*ecdh.PrivateKey
+	extraEcdheBuf [2]*ecdh.PrivateKey
+	mlkemGroup    CurveID
+	Mlkem         *mlkem.DecapsulationKey768
+	MlkemEcdhe    *ecdh.PrivateKey
+	extraMlkem    []hybridKeyShareKey
 }
 
 func (ksp *KeySharePrivateKeys) copyToPrivate(dst *keySharePrivateKeys) {

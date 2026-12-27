@@ -19,6 +19,7 @@ import (
 	"hash"
 	"io"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -49,33 +50,39 @@ var (
 	testingOnlyForceClientHelloSignatureAlgorithms []SignatureScheme
 	defaultCompressionMethods                      = []uint8{compressionNone}
 	defaultSupportedPoints                         = []uint8{pointFormatUncompressed}
+	defaultPSKModes                                = []uint8{pskModeDHE}
 )
 
 func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, error) {
+	hello, keyShareKeys, ech, _, err := c.makeClientHelloPooled(false)
+	return hello, keyShareKeys, ech, err
+}
+
+func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, []byte, error) {
 	config := c.config
 
 	// [UTLS SECTION START]
 	serverName := c.effectiveServerName()
 	if len(serverName) == 0 && !config.InsecureSkipVerify && len(config.InsecureServerNameToVerify) == 0 {
-		return nil, nil, nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
+		return nil, nil, nil, nil, errors.New("tls: at least one of ServerName, InsecureSkipVerify or InsecureServerNameToVerify must be specified in the tls.Config")
 	}
 	// [UTLS SECTION END]
 
 	nextProtosLength := 0
 	for _, proto := range config.NextProtos {
 		if l := len(proto); l == 0 || l > 255 {
-			return nil, nil, nil, errors.New("tls: invalid NextProtos value")
+			return nil, nil, nil, nil, errors.New("tls: invalid NextProtos value")
 		} else {
 			nextProtosLength += 1 + l
 		}
 	}
 	if nextProtosLength > 0xffff {
-		return nil, nil, nil, errors.New("tls: NextProtos values too large")
+		return nil, nil, nil, nil, errors.New("tls: NextProtos values too large")
 	}
 
 	supportedVersions := c.effectiveSupportedVersions(roleClient)
 	if len(supportedVersions) == 0 {
-		return nil, nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
+		return nil, nil, nil, nil, errors.New("tls: no supported versions satisfy MinVersion and MaxVersion")
 	}
 	maxVersion := c.effectiveMaxSupportedVersion(roleClient)
 
@@ -84,9 +91,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		supportedCurves    []CurveID
 		supportedPoints    []uint8
 	)
-	if c.quic != nil {
-		// QUIC never exposes clientHelloMsg via UConn.HandshakeState.Hello, so
-		// read-only slices are safe to share without cloning per handshake.
+	if c.quic != nil || c.utls.sessionController == nil {
+		// Standard TLS / QUIC never expose clientHelloMsg via UConn.HandshakeState.Hello,
+		// so read-only slices are safe to share without cloning per handshake.
 		compressionMethods = defaultCompressionMethods
 		supportedCurves = config.curvePreferencesReadOnly(maxVersion)
 		supportedPoints = defaultSupportedPoints
@@ -156,14 +163,14 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	if c.quic == nil {
 		randBuf := make([]byte, 64)
 		if _, err := io.ReadFull(config.rand(), randBuf); err != nil {
-			return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
+			return nil, nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
 		}
 		hello.random = randBuf[:32:32]
 		hello.sessionId = randBuf[32:64:64]
 	} else {
 		hello.random = make([]byte, 32)
 		if _, err := io.ReadFull(config.rand(), hello.random); err != nil {
-			return nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
+			return nil, nil, nil, nil, errors.New("tls: short read from Rand: " + err.Error())
 		}
 	}
 
@@ -175,6 +182,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 
 	var keyShareKeys *keySharePrivateKeys
+	var pooledKSBuf []byte
 	var err error
 	if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
 		var tls13Suites []uint16
@@ -185,14 +193,14 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		} else {
 			tls13Suites = defaultCipherSuitesTLS13NoAES
 		}
-		if tls13Only && c.quic != nil {
+		if tls13Only && (c.quic != nil || c.utls.sessionController == nil) {
 			hello.cipherSuites = tls13Suites[:len(tls13Suites):len(tls13Suites)]
 		} else {
 			hello.cipherSuites = append(hello.cipherSuites, tls13Suites...)
 		}
 
 		if len(hello.supportedCurves) == 0 {
-			return nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
+			return nil, nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
 		}
 		curveID := hello.supportedCurves[0]
 		keyShareKeys = &keySharePrivateKeys{curveID: curveID}
@@ -201,20 +209,28 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		if curveID == X25519MLKEM768 {
 			keyShareKeys.ecdhe, err = generateECDHEKey(config.rand(), X25519)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			var seed [mlkem.SeedSize]byte
 			defer clear(seed[:])
 			if _, err := io.ReadFull(config.rand(), seed[:]); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			keyShareKeys.mlkem, err = mlkem.NewDecapsulationKey768(seed[:])
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			mlkemEncapsulationKey := keyShareKeys.mlkem.EncapsulationKey().Bytes()
 			x25519EphemeralKey := keyShareKeys.ecdhe.PublicKey().Bytes()
-			keyShareData := make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
+			var keyShareData []byte
+			if poolKS {
+				keyShareData = getBuf(mlkem.EncapsulationKeySize768 + x25519PublicKeySize)
+				pooledKSBuf = keyShareData
+			} else if c.utls.sessionController != nil && c.utls.sessionController.uconnRef != nil {
+				keyShareData = c.utls.sessionController.uconnRef.mlkemKeyShareBuf[:]
+			} else {
+				keyShareData = make([]byte, mlkem.EncapsulationKeySize768+x25519PublicKeySize)
+			}
 			copy(keyShareData, mlkemEncapsulationKey)
 			copy(keyShareData[mlkem.EncapsulationKeySize768:], x25519EphemeralKey)
 			// If both X25519MLKEM768 and X25519 are supported, we send both key
@@ -223,7 +239,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 			if slices.Contains(hello.supportedCurves, X25519) {
 				hello.keyShares = []keyShare{
 					{group: X25519MLKEM768, data: keyShareData},
-					{group: X25519, data: x25519EphemeralKey},
+					{group: X25519, data: keyShareData[mlkem.EncapsulationKeySize768:]},
 				}
 			} else {
 				hello.keyShares = []keyShare{
@@ -232,11 +248,11 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 			}
 		} else {
 			if _, ok := curveForCurveID(curveID); !ok {
-				return nil, nil, nil, errors.New("tls: CurvePreferences includes unsupported curve")
+				return nil, nil, nil, nil, errors.New("tls: CurvePreferences includes unsupported curve")
 			}
 			keyShareKeys.ecdhe, err = generateECDHEKey(config.rand(), curveID)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			hello.keyShares = []keyShare{{group: curveID, data: keyShareKeys.ecdhe.PublicKey().Bytes()}}
 		}
@@ -245,7 +261,11 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	if c.quic != nil {
 		p, err := c.quicGetTransportParameters()
 		if err != nil {
-			return nil, nil, nil, err
+			if pooledKSBuf != nil {
+				clear(pooledKSBuf[:cap(pooledKSBuf)])
+				putBuf(pooledKSBuf)
+			}
+			return nil, nil, nil, nil, err
 		}
 		if p == nil {
 			p = []byte{}
@@ -255,19 +275,26 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 
 	var ech *echClientContext
 	if len(c.config.EncryptedClientHelloConfigList) > 0 {
+		failECH := func(err error) (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, []byte, error) {
+			if pooledKSBuf != nil {
+				clear(pooledKSBuf[:cap(pooledKSBuf)])
+				putBuf(pooledKSBuf)
+			}
+			return nil, nil, nil, nil, err
+		}
 		if c.config.MinVersion != 0 && c.config.MinVersion < VersionTLS13 {
-			return nil, nil, nil, errors.New("tls: MinVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
+			return failECH(errors.New("tls: MinVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated"))
 		}
 		if c.config.MaxVersion != 0 && c.config.MaxVersion <= VersionTLS12 {
-			return nil, nil, nil, errors.New("tls: MaxVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated")
+			return failECH(errors.New("tls: MaxVersion must be >= VersionTLS13 if EncryptedClientHelloConfigList is populated"))
 		}
 		echConfigs, err := parseECHConfigList(c.config.EncryptedClientHelloConfigList)
 		if err != nil {
-			return nil, nil, nil, err
+			return failECH(err)
 		}
 		echConfig := pickECHConfig(echConfigs)
 		if echConfig == nil {
-			return nil, nil, nil, errors.New("tls: EncryptedClientHelloConfigList contains no valid configs")
+			return failECH(errors.New("tls: EncryptedClientHelloConfigList contains no valid configs"))
 		}
 		ech = &echClientContext{config: echConfig}
 		hello.encryptedClientHello = []byte{1} // indicate inner hello
@@ -281,11 +308,11 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 
 		echPK, err := hpke.ParseHPKEPublicKey(ech.config.KemID, ech.config.PublicKey)
 		if err != nil {
-			return nil, nil, nil, err
+			return failECH(err)
 		}
 		suite, err := pickECHCipherSuite(ech.config.SymmetricCipherSuite)
 		if err != nil {
-			return nil, nil, nil, err
+			return failECH(err)
 		}
 		ech.kdfID, ech.aeadID = suite.KDFID, suite.AEADID
 		var infoBuf [256]byte
@@ -293,11 +320,11 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		info = append(info, ech.config.raw...)
 		ech.encapsulatedKey, ech.hpkeContext, err = hpke.SetupSender(ech.config.KemID, suite.KDFID, suite.AEADID, echPK, info)
 		if err != nil {
-			return nil, nil, nil, err
+			return failECH(err)
 		}
 	}
 
-	return hello, keyShareKeys, ech, nil
+	return hello, keyShareKeys, ech, pooledKSBuf, nil
 }
 
 type echClientContext struct {
@@ -337,9 +364,15 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	// need to be reset.
 	c.didResume = false
 
-	hello, keyShareKeys, ech, err := c.makeClientHello()
+	hello, keyShareKeys, ech, ksBuf, err := c.makeClientHelloPooled(true)
 	if err != nil {
 		return err
+	}
+	if ksBuf != nil {
+		defer func() {
+			clear(ksBuf[:cap(ksBuf)])
+			putBuf(ksBuf)
+		}()
 	}
 
 	session, earlySecret, binderKey, err := c.loadSession(hello)
@@ -402,6 +435,25 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 		defer PooledHashPut(earlyTranscript)
 	}
 
+	// Marshal ClientHello once into a pooled buffer so writeHandshakeRecord
+	// and TLS 1.3 transcriptMsg reuse the exact same bytes (cleared on HRR).
+	if hello.original == nil {
+		helloBuf := getBuf(hello.marshaledSize())
+		b := cryptobyte.NewFixedBuilder(helloBuf[:0])
+		if err := hello.marshalTo(b); err == nil {
+			if raw, err := b.Bytes(); err == nil {
+				hello.original = raw
+				defer func() {
+					hello.original = nil
+					putBuf(helloBuf)
+				}()
+			} else {
+				putBuf(helloBuf)
+			}
+		} else {
+			putBuf(helloBuf)
+		}
+	}
 	if _, err := c.writeHandshakeRecord(hello, earlyTranscript); err != nil {
 		return err
 	}
@@ -486,7 +538,11 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 	if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
 		// Require DHE on resumption as it guarantees forward secrecy against
 		// compromise of the session ticket key. See RFC 8446, Section 4.2.9.
-		hello.pskModes = []uint8{pskModeDHE}
+		if c.quic != nil || c.utls.sessionController == nil {
+			hello.pskModes = defaultPSKModes
+		} else {
+			hello.pskModes = []uint8{pskModeDHE}
+		}
 	}
 
 	// Session resumption is not allowed if renegotiating because
@@ -1276,9 +1332,15 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 	defer func() {
 		if !committed {
 			handles.release()
+			runtime.SetFinalizer(handles, nil)
 		}
 	}()
-	certs := make([]*x509.Certificate, len(certificates))
+	var certs []*x509.Certificate
+	if len(certificates) <= len(handles.certsBuf) {
+		certs = handles.certsBuf[:len(certificates)]
+	} else {
+		certs = make([]*x509.Certificate, len(certificates))
+	}
 	for i, asn1Data := range certificates {
 		cert, err := globalCertCache.newCert(asn1Data)
 		if err != nil {
@@ -1499,6 +1561,23 @@ func (c *Conn) clientSessionCacheKey() string {
 	return ""
 }
 
+// maybeIPAddr quickly rejects strings that cannot possibly be IPv4/IPv6
+// literals before calling netip.ParseAddr, avoiding ParseAddr overhead for
+// ordinary DNS hostnames on every handshake.
+func maybeIPAddr(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || c == '.' || c == ':' || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // hostnameInSNI converts name into an appropriate hostname for SNI.
 // Literal IP addresses and absolute FQDNs are not permitted as SNI values.
 // See RFC 6066, Section 3.
@@ -1510,8 +1589,10 @@ func hostnameInSNI(name string) string {
 	if i := strings.LastIndex(host, "%"); i > 0 {
 		host = host[:i]
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return ""
+	if maybeIPAddr(host) {
+		if _, err := netip.ParseAddr(host); err == nil {
+			return ""
+		}
 	}
 	for len(name) > 0 && name[len(name)-1] == '.' {
 		name = name[:len(name)-1]

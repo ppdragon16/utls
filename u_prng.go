@@ -66,7 +66,7 @@ func newSaltedPRNGSeed(seed *PRNGSeed, salt string) (*PRNGSeed, error) {
 type prng struct {
 	rand              *rand.Rand
 	randomStreamMutex sync.Mutex
-	randomStream      *sha3.SHAKE
+	randomStream      sha3.SHAKE
 	buf               [8]byte
 }
 
@@ -81,13 +81,11 @@ func newPRNG() (*prng, error) {
 
 // newPRNGWithSeed initializes a new PRNG using an existing seed.
 func newPRNGWithSeed(seed *PRNGSeed) (*prng, error) {
-	shake := sha3.NewSHAKE256()
-	_, err := shake.Write(seed[:])
-	if err != nil {
-		return nil, err
-	}
 	p := &prng{
-		randomStream: shake,
+		randomStream: *sha3.NewSHAKE256(),
+	}
+	if _, err := p.randomStream.Write(seed[:]); err != nil {
+		return nil, err
 	}
 	p.rand = rand.New(p)
 	return p, nil
