@@ -387,7 +387,7 @@ func (c *Conn) owningUConn() *UConn {
 
 // clearPostHandshakeState releases ephemeral key share private keys, pooled
 // handshake scratch buffers, ECH context, and (when renegotiation cannot run)
-// preset ClientHello references once a handshake finishes.
+// rawHelloBuf and preset ClientHello references once a handshake finishes.
 func (c *UConn) clearPostHandshakeState() {
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
@@ -399,11 +399,20 @@ func (c *UConn) clearPostHandshakeState() {
 	c.HandshakeState.State13.EcdheKey = nil
 	c.keyShareKeysVal = KeySharePrivateKeys{}
 	c.clientHelloSpec = nil
-	c.releasePrivateHelloScratch()
-	c.releaseECHCtx()
 
-	if c.vers == VersionTLS13 || c.config == nil || c.config.Renegotiation == RenegotiateNever || c.handshakeErr != nil {
-		c.releaseMLKEMKeyShareBuf()
+	dropPreset := c.vers == VersionTLS13 || c.config == nil || c.config.Renegotiation == RenegotiateNever || c.handshakeErr != nil
+	var buf, ksBuf []byte
+	c.rawHelloMu.Lock()
+	priv := c.takePrivateHelloLocked()
+	ech := c.takeECHCtxLocked()
+	if dropPreset {
+		buf = c.takeRawHelloBufLocked()
+		ksBuf = c.takeMLKEMKeyShareBufLocked()
+	}
+	c.rawHelloMu.Unlock()
+	releaseHelloResources(buf, ksBuf, priv, ech)
+
+	if dropPreset {
 		c.Extensions = nil
 		c.ech = nil
 		c.certCompressionAlgs = nil
@@ -1069,38 +1078,43 @@ func (uconn *UConn) releasePrivateHelloScratch() {
 	}
 }
 
-func (uconn *UConn) enterHandshake() func() {
+func releaseHelloResources(buf, ksBuf []byte, priv *privateHelloScratch, ech *echClientContext) {
+	if buf != nil {
+		putBuf(buf)
+	}
+	if ksBuf != nil {
+		putBuf(ksBuf)
+	}
+	if priv != nil {
+		*priv = privateHelloScratch{}
+		privateHelloScratchPool.Put(priv)
+	}
+	if ech != nil {
+		ech.releaseEncodedInner()
+	}
+}
+
+func (uconn *UConn) beginHandshake() {
 	uconn.rawHelloMu.Lock()
 	uconn.inHandshake = true
 	uconn.rawHelloMu.Unlock()
-	return func() {
-		var buf []byte
-		var ksBuf []byte
-		var priv *privateHelloScratch
-		var ech *echClientContext
-		uconn.rawHelloMu.Lock()
-		uconn.inHandshake = false
-		if uconn.helloClosed {
-			buf = uconn.takeRawHelloBufLocked()
-			ksBuf = uconn.takeMLKEMKeyShareBufLocked()
-			priv = uconn.takePrivateHelloLocked()
-			ech = uconn.takeECHCtxLocked()
-		}
-		uconn.rawHelloMu.Unlock()
-		if buf != nil {
-			putBuf(buf)
-		}
-		if ksBuf != nil {
-			putBuf(ksBuf)
-		}
-		if priv != nil {
-			*priv = privateHelloScratch{}
-			privateHelloScratchPool.Put(priv)
-		}
-		if ech != nil {
-			ech.releaseEncodedInner()
-		}
+}
+
+func (uconn *UConn) endHandshake() {
+	var buf []byte
+	var ksBuf []byte
+	var priv *privateHelloScratch
+	var ech *echClientContext
+	uconn.rawHelloMu.Lock()
+	uconn.inHandshake = false
+	if uconn.helloClosed {
+		buf = uconn.takeRawHelloBufLocked()
+		ksBuf = uconn.takeMLKEMKeyShareBufLocked()
+		priv = uconn.takePrivateHelloLocked()
+		ech = uconn.takeECHCtxLocked()
 	}
+	uconn.rawHelloMu.Unlock()
+	releaseHelloResources(buf, ksBuf, priv, ech)
 }
 
 func (uconn *UConn) Close() error {
@@ -1118,19 +1132,7 @@ func (uconn *UConn) Close() error {
 		ech = uconn.takeECHCtxLocked()
 	}
 	uconn.rawHelloMu.Unlock()
-	if buf != nil {
-		putBuf(buf)
-	}
-	if ksBuf != nil {
-		putBuf(ksBuf)
-	}
-	if priv != nil {
-		*priv = privateHelloScratch{}
-		privateHelloScratchPool.Put(priv)
-	}
-	if ech != nil {
-		ech.releaseEncodedInner()
-	}
+	releaseHelloResources(buf, ksBuf, priv, ech)
 	return err
 }
 
@@ -1510,7 +1512,8 @@ func (c *UConn) handleRenegotiation() error {
 		return err
 	}
 
-	defer c.enterHandshake()()
+	c.beginHandshake()
+	defer c.endHandshake()
 
 	// [uTLS section begins]
 	if c.ClientHelloID == HelloGolang {

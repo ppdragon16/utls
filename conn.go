@@ -2134,7 +2134,8 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
 
 	uc := c.owningUConn()
 	if uc != nil {
-		defer uc.enterHandshake()()
+		uc.beginHandshake()
+		defer uc.endHandshake()
 		if c.isClient {
 			c.handshakeErr = uc.BuildHandshakeState()
 		}

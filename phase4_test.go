@@ -371,6 +371,9 @@ func TestUConnSizeAndPostHandshakeRelease(t *testing.T) {
 	if cli.HandshakeState.Hello.cachedPrivateHello != nil {
 		t.Fatal("Hello.cachedPrivateHello not cleared after TLS 1.3 handshake")
 	}
+	if cli.rawHelloBuf != nil || cli.HandshakeState.Hello.Raw != nil {
+		t.Fatal("rawHelloBuf not released after TLS 1.3 handshake")
+	}
 	if cli.HandshakeState.Hello.CipherSuites != nil || cli.HandshakeState.Hello.KeyShares != nil {
 		t.Fatal("Hello preset slices not cleared after TLS 1.3 handshake")
 	}
