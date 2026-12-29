@@ -1022,6 +1022,9 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 // readFromUntilMinCap is like readFromUntil, sizing initial allocations to at
 // least minCap bytes when growing an empty/undersized buffer.
 func (c *Conn) readFromUntilMinCap(r io.Reader, n, minCap int) error {
+	if c.rawInput.Len() >= n {
+		return nil
+	}
 	if c.buffersRecycled {
 		c.buffersRecycled = false
 	}
@@ -1039,9 +1042,6 @@ func (c *Conn) readFromUntilMinCap(r io.Reader, n, minCap int) error {
 		return nil
 	}
 
-	if c.rawInput.Len() >= n {
-		return nil
-	}
 	needs := n - c.rawInput.Len()
 	// There might be extra input waiting on the wire. Make a best effort
 	// attempt to fetch it so that it can be used in (*Conn).Read to

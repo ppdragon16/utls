@@ -375,3 +375,37 @@ func TestUConnSizeAndPostHandshakeRelease(t *testing.T) {
 		t.Fatal("Hello preset slices not cleared after TLS 1.3 handshake")
 	}
 }
+
+type spyRawInputBuffer struct {
+	bytesDetachBuf
+	growCalls      int
+	readFromNCalls int
+}
+
+func (s *spyRawInputBuffer) Grow(n int) {
+	s.growCalls++
+	s.bytesDetachBuf.Grow(n)
+}
+
+func (s *spyRawInputBuffer) ReadFromN(r io.Reader, n int) error {
+	s.readFromNCalls++
+	return nil
+}
+
+func TestReadFromUntilMinCapSkipsGrowWhenBuffered(t *testing.T) {
+	spy := &spyRawInputBuffer{}
+	spy.Write([]byte{0x17, 0x03, 0x03, 0x00, 0x10, 0x01, 0x02}) // 7 bytes buffered (>= 5, < 1536)
+	c := &Conn{
+		rawInput:  spy,
+		rawInputN: spy,
+	}
+	if err := c.readFromUntilMinCap(bytes.NewReader(nil), 5, 1536); err != nil {
+		t.Fatalf("readFromUntilMinCap: %v", err)
+	}
+	if spy.growCalls != 0 {
+		t.Fatalf("Grow called %d times when rawInput.Len() >= n, want 0", spy.growCalls)
+	}
+	if spy.readFromNCalls != 0 {
+		t.Fatalf("ReadFromN called %d times when rawInput.Len() >= n, want 0", spy.readFromNCalls)
+	}
+}
