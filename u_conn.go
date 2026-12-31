@@ -966,15 +966,6 @@ func (uconn *UConn) setECHCtx(ech *echClientContext) {
 	}
 }
 
-func (uconn *UConn) releaseECHCtx() {
-	uconn.rawHelloMu.Lock()
-	old := uconn.takeECHCtxLocked()
-	uconn.rawHelloMu.Unlock()
-	if old != nil {
-		old.releaseEncodedInner()
-	}
-}
-
 func (uconn *UConn) acquireMLKEMKeyShareBuf() []byte {
 	const size = mlkem.EncapsulationKeySize768 + x25519PublicKeySize
 	uconn.rawHelloMu.Lock()
@@ -1035,15 +1026,6 @@ func (uconn *UConn) takeMLKEMKeyShareBufLocked() []byte {
 	return buf
 }
 
-func (uconn *UConn) releaseMLKEMKeyShareBuf() {
-	uconn.rawHelloMu.Lock()
-	buf := uconn.takeMLKEMKeyShareBufLocked()
-	uconn.rawHelloMu.Unlock()
-	if buf != nil {
-		putBuf(buf)
-	}
-}
-
 func (uconn *UConn) copyHelloToPrivate() *clientHelloMsg {
 	uconn.rawHelloMu.Lock()
 	s := uconn.privateHello
@@ -1068,16 +1050,6 @@ func (uconn *UConn) takePrivateHelloLocked() *privateHelloScratch {
 		uconn.HandshakeState.Hello.cachedPrivateHello = nil
 	}
 	return s
-}
-
-func (uconn *UConn) releasePrivateHelloScratch() {
-	uconn.rawHelloMu.Lock()
-	s := uconn.takePrivateHelloLocked()
-	uconn.rawHelloMu.Unlock()
-	if s != nil {
-		*s = privateHelloScratch{}
-		privateHelloScratchPool.Put(s)
-	}
 }
 
 func releaseHelloResources(buf, ksBuf []byte, priv *privateHelloScratch, ech *echClientContext) {
