@@ -416,6 +416,10 @@ func (c *UConn) clearPostHandshakeState() {
 		c.Extensions = nil
 		c.ech = nil
 		c.certCompressionAlgs = nil
+		c.utls.offeredALPSMask = 0
+		c.utls.offeredALPSOld = nil
+		c.utls.offeredALPSNew = nil
+		c.utls.localApplicationSettings = nil
 		if c.sessionController != nil {
 			c.sessionController.sessionTicketExt = nil
 			c.sessionController.pskExtension = nil

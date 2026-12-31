@@ -377,6 +377,9 @@ func TestUConnSizeAndPostHandshakeRelease(t *testing.T) {
 	if cli.HandshakeState.Hello.CipherSuites != nil || cli.HandshakeState.Hello.KeyShares != nil {
 		t.Fatal("Hello preset slices not cleared after TLS 1.3 handshake")
 	}
+	if cli.utls.offeredALPSOld != nil || cli.utls.offeredALPSNew != nil || cli.utls.offeredALPSMask != 0 || cli.utls.localApplicationSettings != nil {
+		t.Fatal("ALPS preset references not cleared after TLS 1.3 handshake")
+	}
 }
 
 type spyRawInputBuffer struct {
