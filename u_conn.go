@@ -32,24 +32,13 @@ const BuildByGoTLS ClientHelloBuildStatus = 2
 type UConn struct {
 	*Conn
 
-	Extensions        []TLSExtension
-	ClientHelloID     ClientHelloID
-	sessionController *sessionController
-
+	Extensions             []TLSExtension
+	ClientHelloID          ClientHelloID
+	sessionController      *sessionController
 	clientHelloBuildStatus ClientHelloBuildStatus
-	presetApplied          bool
 	clientHelloSpec        *ClientHelloSpec
 
 	HandshakeState PubClientHandshakeState
-
-	greaseSeed [ssl_grease_last_index]uint16
-
-	omitSNIExtension bool
-
-	// skipResumptionOnNilExtension is copied from `Config.PreferSkipResumptionOnNilExtension`.
-	//
-	// By default, if ClientHelloSpec is predefined or utls-generated (as opposed to HelloCustom), this flag will be updated to true.
-	skipResumptionOnNilExtension bool
 
 	// certCompressionAlgs represents the set of advertised certificate compression
 	// algorithms, as specified in the ClientHello. This is only relevant client-side, for the
@@ -70,8 +59,15 @@ type UConn struct {
 	rawHelloBuf   []byte
 	mlkemKeyShare []byte
 	privateHello  *privateHelloScratch
-	inHandshake   bool
-	helloClosed   bool
+
+	presetApplied    bool
+	omitSNIExtension bool
+	// skipResumptionOnNilExtension is copied from `Config.PreferSkipResumptionOnNilExtension`.
+	//
+	// By default, if ClientHelloSpec is predefined or utls-generated (as opposed to HelloCustom), this flag will be updated to true.
+	skipResumptionOnNilExtension bool
+	inHandshake                  bool
+	helloClosed                  bool
 
 	// Embedded backing storage for 1:1 per-UConn structs to avoid separate heap allocations.
 	connVal         Conn
@@ -80,6 +76,7 @@ type UConn struct {
 	suite13Val      PubCipherSuiteTLS13
 	sessionCtrlVal  sessionController
 	keyShareKeysVal KeySharePrivateKeys
+	greaseSeed      [ssl_grease_last_index]uint16
 	randBuf         [64 + 2*ssl_grease_last_index]byte
 }
 
@@ -1350,23 +1347,24 @@ func (c *Conn) utlsConnectionStateLocked(state *ConnectionState) {
 
 type utlsConnExtraFields struct {
 	// Application Settings (ALPS)
-	peerApplicationSettings      []byte
-	localApplicationSettings     []byte
-	applicationSettingsCodepoint uint16
-	offeredALPSMask              uint8 // bit 0: 17513, bit 1: 17613
-	offeredALPSOld               []string
-	offeredALPSNew               []string
+	peerApplicationSettings  []byte
+	localApplicationSettings []byte
+	offeredALPSOld           []string
+	offeredALPSNew           []string
 
 	sessionController *sessionController
 
 	// Per-connection overrides derived from uTLS presets/extensions so shared
 	// *Config instances are never mutated in place.
-	minVersion            uint16
-	maxVersion            uint16
-	serverName            string
-	serverNameSet         bool
-	clientSessionCache    ClientSessionCache
-	clientSessionCacheSet bool
+	serverName         string
+	clientSessionCache ClientSessionCache
+
+	applicationSettingsCodepoint uint16
+	minVersion                   uint16
+	maxVersion                   uint16
+	offeredALPSMask              uint8 // bit 0: 17513, bit 1: 17613
+	serverNameSet                bool
+	clientSessionCacheSet        bool
 }
 
 func (c *Conn) effectiveClientSessionCache() ClientSessionCache {

@@ -43,7 +43,7 @@ func (l QUICEncryptionLevel) String() string {
 type QUICConn struct {
 	conn *Conn
 
-	sessionTicketSent bool
+	quicVal quicState
 }
 
 // A QUICConfig configures a [QUICConn].
@@ -150,13 +150,10 @@ type quicState struct {
 	// secrets, Handshake data, Application write secret, Application data.
 	eventArr [8]QUICEvent
 
-	started  bool
 	signalc  chan struct{}   // handshake data is available to be read
 	blockedc chan struct{}   // handshake is waiting for data, closed when done
 	cancelc  <-chan struct{} // handshake has been canceled
 	cancel   context.CancelFunc
-
-	waitingForDrain bool
 
 	// readbuf is shared between HandleData and the handshake goroutine.
 	// HandshakeCryptoData passes ownership to the handshake goroutine by
@@ -165,7 +162,10 @@ type quicState struct {
 
 	transportParams []byte // to send to the peer
 
+	started             bool
+	waitingForDrain     bool
 	enableSessionEvents bool
+	sessionTicketSent   bool
 }
 
 // QUICClient returns a new TLS client side connection using QUICTransport as the
@@ -189,15 +189,17 @@ func QUICServer(config *QUICConfig) *QUICConn {
 }
 
 func newQUICConn(conn *Conn, config *QUICConfig) *QUICConn {
-	conn.quic = &quicState{
-		signalc:             make(chan struct{}),
-		blockedc:            make(chan struct{}),
-		enableSessionEvents: config.EnableSessionEvents,
-	}
-	conn.quic.events = conn.quic.eventArr[:0]
-	return &QUICConn{
+	q := &QUICConn{
 		conn: conn,
+		quicVal: quicState{
+			signalc:             make(chan struct{}),
+			blockedc:            make(chan struct{}),
+			enableSessionEvents: config.EnableSessionEvents,
+		},
 	}
+	q.quicVal.events = q.quicVal.eventArr[:0]
+	conn.quic = &q.quicVal
+	return q
 }
 
 // Start starts the client or server handshake protocol.
@@ -328,10 +330,10 @@ func (q *QUICConn) SendSessionTicket(opts QUICSessionTicketOptions) error {
 	if c.isClient {
 		return quicError(errors.New("tls: SendSessionTicket called on the client"))
 	}
-	if q.sessionTicketSent {
+	if q.quicVal.sessionTicketSent {
 		return quicError(errors.New("tls: SendSessionTicket called multiple times"))
 	}
-	q.sessionTicketSent = true
+	q.quicVal.sessionTicketSent = true
 	return quicError(c.sendSessionTicket(opts.EarlyData, opts.Extra))
 }
 

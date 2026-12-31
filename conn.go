@@ -31,29 +31,17 @@ import (
 type Conn struct {
 	// constant
 	conn        net.Conn
-	isClient    bool
 	handshakeFn func(context.Context) error // (*Conn).clientHandshake or serverHandshake
 	quic        *quicState                  // nil for non-QUIC connections
 
-	// isHandshakeComplete is true if the connection is currently transferring
-	// application data (i.e. is not currently processing a handshake).
-	// isHandshakeComplete is true implies handshakeErr == nil.
-	isHandshakeComplete atomic.Bool
 	// constant after handshake; protected by handshakeMutex
 	handshakeMutex sync.Mutex
 	handshakeErr   error   // error resulting from handshake
-	vers           uint16  // TLS version
-	haveVers       bool    // version has been negotiated
 	config         *Config // configuration passed to constructor
 	// handshakes counts the number of handshakes performed on the
 	// connection so far. If renegotiation is disabled then this is either
 	// zero or one.
 	handshakes       int
-	extMasterSecret  bool
-	didResume        bool // whether this connection was a session resumption
-	didHRR           bool // whether a HelloRetryRequest was sent/received
-	cipherSuite      uint16
-	curveID          CurveID
 	ocspResponse     []byte   // stapled OCSP response
 	scts             [][]byte // signed certificate timestamps from server
 	peerCertificates []*x509.Certificate
@@ -65,30 +53,43 @@ type Conn struct {
 	verifiedChains [][]*x509.Certificate
 	// serverName contains the server name indicated by the client, if any.
 	serverName string
-	// secureRenegotiation is true if the server echoed the secure
-	// renegotiation extension. (This is meaningless as a server because
-	// renegotiation is not supported in that case.)
-	secureRenegotiation bool
 	// ekm is a closure for exporting keying material.
 	ekm func(label string, context []byte, length int) ([]byte, error)
 	// resumptionSecret is the resumption_master_secret for handling
 	// or sending NewSessionTicket messages.
 	resumptionSecret []byte
-	echAccepted      bool
-
 	// ticketKeys is the set of active session ticket keys for this
 	// connection. The first one is used to encrypt new tickets and
 	// all are tried to decrypt tickets.
 	ticketKeys []ticketKey
+	// closeNotifyErr is any error from sending the alertCloseNotify record.
+	closeNotifyErr error
+	// clientProtocol is the negotiated ALPN protocol.
+	clientProtocol string
 
+	// Packed read-mostly scalar/flag fields (16 bytes).
+	vers        uint16  // TLS version
+	cipherSuite uint16
+	curveID     CurveID
+	isClient    bool
+	// isHandshakeComplete is true if the connection is currently transferring
+	// application data (i.e. is not currently processing a handshake).
+	// isHandshakeComplete is true implies handshakeErr == nil.
+	isHandshakeComplete atomic.Bool
+	haveVers            bool // version has been negotiated
+	extMasterSecret     bool
+	didResume           bool // whether this connection was a session resumption
+	didHRR              bool // whether a HelloRetryRequest was sent/received
+	// secureRenegotiation is true if the server echoed the secure
+	// renegotiation extension. (This is meaningless as a server because
+	// renegotiation is not supported in that case.)
+	secureRenegotiation bool
+	echAccepted         bool
 	// clientFinishedIsFirst is true if the client sent the first Finished
 	// message during the most recent handshake. This is recorded because
 	// the first transmitted Finished message is the tls-unique
 	// channel-binding value.
 	clientFinishedIsFirst bool
-
-	// closeNotifyErr is any error from sending the alertCloseNotify record.
-	closeNotifyErr error
 	// closeNotifySent is true if the Conn attempted to send an
 	// alertCloseNotify record.
 	closeNotifySent bool
@@ -100,17 +101,14 @@ type Conn struct {
 	clientFinished [12]byte
 	serverFinished [12]byte
 
-	// clientProtocol is the negotiated ALPN protocol.
-	clientProtocol string
-
 	utls utlsConnExtraFields // [UTLS] used for extensive things such as ALPS, PSK, etc
 
 	// Read-side state (protected by in.Mutex unless noted).
 	in        halfConn
-	rawInput  BytesBuffer                                  // raw input, starting with a record header
-	rawInputN interface{ ReadFromN(io.Reader, int) error } // rawInput if it supports zero-copy reads
-	input     bytes.Reader                                 // application data waiting to be read, from rawInput.Next
-	hand      BytesBuffer                                  // handshake data waiting to be read
+	rawInput  BytesBuffer                                   // raw input, starting with a record header
+	rawInputN interface{ ReadFromN(io.Reader, int) error }  // rawInput if it supports zero-copy reads
+	input     bytes.Reader                                  // application data waiting to be read, from rawInput.Next
+	hand      BytesBuffer                                   // handshake data waiting to be read
 
 	// retryCount counts the number of consecutive non-advancing records
 	// received by Conn.readRecord. That is, records that neither advance the
@@ -132,9 +130,8 @@ type Conn struct {
 	_ cpu.CacheLinePad
 
 	// Write-side state (protected by out.Mutex unless noted).
-	out       halfConn
-	buffering bool   // whether records are buffered in sendBuf
-	sendBuf   []byte // a buffer of records waiting to be sent
+	out     halfConn
+	sendBuf []byte // a buffer of records waiting to be sent
 
 	// bytesSent counts the bytes of application data sent.
 	// packetsSent counts packets.
@@ -144,6 +141,7 @@ type Conn struct {
 	// activeCall indicates whether Close has been call in the low bit.
 	// the rest of the bits are the number of goroutines in Conn.Write.
 	activeCall atomic.Int32
+	buffering  bool // whether records are buffered in sendBuf
 
 	tmp [16]byte
 }
@@ -263,19 +261,16 @@ func (c *Conn) DrainVisionReadBuffers(b []byte) (n int, done bool, err error) {
 type halfConn struct {
 	sync.Mutex
 
-	err     error  // first permanent error
-	version uint16 // protocol version
-	cipher  any    // cipher algorithm
-	mac     hash.Hash
-	seq     [8]byte // 64-bit sequence number
-
-	scratchBuf [13]byte // to avoid allocs; interface method args escape
-
-	nextCipher any       // next encryption state
-	nextMac    hash.Hash // next MAC algorithm
-
-	level         QUICEncryptionLevel // current QUIC encryption level
+	err           error               // first permanent error
+	cipher        any                 // cipher algorithm
+	mac           hash.Hash
+	nextCipher    any                 // next encryption state
+	nextMac       hash.Hash           // next MAC algorithm
 	trafficSecret []byte              // current TLS 1.3 traffic secret
+	level         QUICEncryptionLevel // current QUIC encryption level
+	version       uint16              // protocol version
+	seq           [8]byte             // 64-bit sequence number
+	scratchBuf    [13]byte            // to avoid allocs; interface method args escape
 }
 
 type permanentError struct {

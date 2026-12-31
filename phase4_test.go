@@ -332,10 +332,20 @@ func TestCacheLinePaddingLayout(t *testing.T) {
 }
 
 func TestUConnSizeAndPostHandshakeRelease(t *testing.T) {
-	if sz := unsafe.Sizeof(UConn{}); sz >= 3600 {
-		t.Fatalf("sizeof(UConn) = %d, want < 3600", sz)
+	if sz := unsafe.Sizeof(UConn{}); sz > 2688 {
+		t.Fatalf("sizeof(UConn) = %d, want <= 2688", sz)
 	} else {
 		t.Logf("sizeof(UConn) = %d bytes", sz)
+	}
+	if sz := unsafe.Sizeof(Conn{}); sz > 1024 {
+		t.Fatalf("sizeof(Conn) = %d, want <= 1024", sz)
+	} else {
+		t.Logf("sizeof(Conn) = %d bytes", sz)
+	}
+	if sz := unsafe.Sizeof(QUICConn{}); sz > 576 {
+		t.Fatalf("sizeof(QUICConn) = %d, want <= 576", sz)
+	} else {
+		t.Logf("sizeof(QUICConn) = %d bytes", sz)
 	}
 
 	c1, c2 := net.Pipe()

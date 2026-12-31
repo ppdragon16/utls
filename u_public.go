@@ -145,29 +145,26 @@ func (c *PubCipherSuiteTLS13) toPrivate() *cipherSuiteTLS13 {
 
 type PubServerHelloMsg struct {
 	Raw                          []byte // renamed to serverHelloMsg.original in crypto/tls
-	Vers                         uint16
 	Random                       []byte
 	SessionId                    []byte
+	NextProtos                   []string
+	Scts                         [][]byte
+	SecureRenegotiation          []byte
+	AlpnProtocol                 string
+	ServerShare                  KeyShare
+	Cookie                       []byte // HelloRetryRequest extension
+	Vers                         uint16
 	CipherSuite                  uint16
+	SupportedVersion             uint16
+	SelectedIdentity             uint16
+	SelectedGroup                CurveID // HelloRetryRequest extension
 	CompressionMethod            uint8
 	NextProtoNeg                 bool
-	NextProtos                   []string
 	OcspStapling                 bool
-	Scts                         [][]byte
 	ExtendedMasterSecret         bool
 	TicketSupported              bool // used by go tls to determine whether to add the session ticket ext
-	SecureRenegotiation          []byte
 	SecureRenegotiationSupported bool
-	AlpnProtocol                 string
-
-	// 1.3
-	SupportedVersion        uint16
-	ServerShare             KeyShare
-	SelectedIdentityPresent bool
-	SelectedIdentity        uint16
-	Cookie                  []byte  // HelloRetryRequest extension
-	SelectedGroup           CurveID // HelloRetryRequest extension
-
+	SelectedIdentityPresent      bool
 }
 
 func (shm *serverHelloMsg) copyToPublic(dst *PubServerHelloMsg) *PubServerHelloMsg {
@@ -201,41 +198,39 @@ func (shm *serverHelloMsg) copyToPublic(dst *PubServerHelloMsg) *PubServerHelloM
 }
 
 type PubClientHelloMsg struct {
-	Raw                          []byte // renamed to clientHelloMsg.original in crypto/tls
-	Vers                         uint16
-	Random                       []byte
-	SessionId                    []byte
-	CipherSuites                 []uint16
-	CompressionMethods           []uint8
-	NextProtoNeg                 bool
-	ServerName                   string
-	OcspStapling                 bool
-	Scts                         bool
-	Ems                          bool // [uTLS] actually implemented due to its prevalence
-	SupportedCurves              []CurveID
-	SupportedPoints              []uint8
-	TicketSupported              bool
-	SessionTicket                []uint8
-	SupportedSignatureAlgorithms []SignatureScheme
-	SecureRenegotiation          []byte
-	SecureRenegotiationSupported bool
-	AlpnProtocols                []string
-
-	// 1.3
+	Raw                              []byte // renamed to clientHelloMsg.original in crypto/tls
+	Random                           []byte
+	SessionId                        []byte
+	CipherSuites                     []uint16
+	CompressionMethods               []uint8
+	ServerName                       string
+	SupportedCurves                  []CurveID
+	SupportedPoints                  []uint8
+	SessionTicket                    []uint8
+	SupportedSignatureAlgorithms     []SignatureScheme
+	SecureRenegotiation              []byte
+	AlpnProtocols                    []string
 	SupportedSignatureAlgorithmsCert []SignatureScheme
 	SupportedVersions                []uint16
 	Cookie                           []byte
 	KeyShares                        []KeyShare
-	EarlyData                        bool
 	PskModes                         []uint8
 	PskIdentities                    []PskIdentity
 	PskBinders                       [][]byte
 	QuicTransportParameters          []byte
+	cachedPrivateHello               *clientHelloMsg // todo: further optimize to reduce clientHelloMsg construction
+	encryptedClientHello             []byte
 
-	cachedPrivateHello   *clientHelloMsg // todo: further optimize to reduce clientHelloMsg construction
-	encryptedClientHello []byte
-	defaultBytes         [2]uint8  // per-hello backing for default CompressionMethods/SupportedPoints
-	defaultVersions      [4]uint16 // per-hello backing for default SupportedVersions
+	defaultVersions              [4]uint16 // per-hello backing for default SupportedVersions
+	Vers                         uint16
+	defaultBytes                 [2]uint8 // per-hello backing for default CompressionMethods/SupportedPoints
+	NextProtoNeg                 bool
+	OcspStapling                 bool
+	Scts                         bool
+	Ems                          bool // [uTLS] actually implemented due to its prevalence
+	TicketSupported              bool
+	SecureRenegotiationSupported bool
+	EarlyData                    bool
 }
 
 func (chm *PubClientHelloMsg) copyToPrivate(dst *clientHelloMsg, ksScratch []keyShare) *clientHelloMsg {
@@ -828,14 +823,14 @@ func (kpk *kemPrivateKey) ToPublic() *KemPrivateKey {
 }
 
 type KeySharePrivateKeys struct {
-	CurveID       CurveID
 	Ecdhe         *ecdh.PrivateKey
 	extraEcdhe    []*ecdh.PrivateKey
 	extraEcdheBuf [2]*ecdh.PrivateKey
-	mlkemGroup    CurveID
 	Mlkem         *mlkem.DecapsulationKey768
 	MlkemEcdhe    *ecdh.PrivateKey
 	extraMlkem    []hybridKeyShareKey
+	CurveID       CurveID
+	mlkemGroup    CurveID
 }
 
 func (ksp *KeySharePrivateKeys) copyToPrivate(dst *keySharePrivateKeys) {
