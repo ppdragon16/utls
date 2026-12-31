@@ -392,6 +392,112 @@ func TestUConnSizeAndPostHandshakeRelease(t *testing.T) {
 	}
 }
 
+func TestUConnTLS12PostHandshakeReleaseAndZeroing(t *testing.T) {
+	allZero := func(b []byte) bool {
+		for _, v := range b {
+			if v != 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, tc := range []struct {
+		name              string
+		reneg             RenegotiationSupport
+		keepAfterHS       bool
+		wantReturnedCount int
+	}{
+		{name: "RenegotiateNever", reneg: RenegotiateNever, keepAfterHS: false, wantReturnedCount: 1},
+		{name: "RenegotiateOnceAsClient", reneg: RenegotiateOnceAsClient, keepAfterHS: true, wantReturnedCount: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origGet, origPut := GetBuffer, PutBuffer
+			defer func() {
+				GetBuffer = origGet
+				PutBuffer = origPut
+			}()
+
+			var mu sync.Mutex
+			var returned [][]byte
+			GetBuffer = func(size int) []byte {
+				return make([]byte, size)
+			}
+			PutBuffer = func(b []byte) {
+				mu.Lock()
+				returned = append(returned, b[:cap(b)])
+				mu.Unlock()
+			}
+
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			srvCfg := testConfig.Clone()
+			srvCfg.MaxVersion = VersionTLS12
+			srv := Server(c1, srvCfg)
+			cli := UClient(c2, &Config{
+				ServerName:         "example.com",
+				InsecureSkipVerify: true,
+				MaxVersion:         VersionTLS12,
+				Renegotiation:      tc.reneg,
+			}, HelloChrome_133)
+
+			if err := cli.BuildHandshakeState(); err != nil {
+				t.Fatalf("cli.BuildHandshakeState: %v", err)
+			}
+			if len(cli.rawHelloBuf) == 0 {
+				t.Fatal("expected rawHelloBuf populated after BuildHandshakeState")
+			}
+			rawPtr := &cli.rawHelloBuf[0]
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- srv.Handshake()
+			}()
+			if err := cli.Handshake(); err != nil {
+				t.Fatalf("cli.Handshake: %v", err)
+			}
+			if err := <-errCh; err != nil {
+				t.Fatalf("srv.Handshake: %v", err)
+			}
+			if cli.vers != VersionTLS12 {
+				t.Fatalf("negotiated version = 0x%x, want TLS 1.2 (0x%x)", cli.vers, VersionTLS12)
+			}
+			// Check the final rawHelloBuf captured after BuildHandshakeState inside Handshake().
+			if tc.keepAfterHS {
+				if cli.rawHelloBuf == nil || len(cli.HandshakeState.Hello.Raw) == 0 {
+					t.Fatal("expected rawHelloBuf and Hello.Raw retained for renegotiable TLS 1.2 conn")
+				}
+				rawPtr = &cli.rawHelloBuf[0]
+				_ = c1.Close()
+				_ = cli.Close()
+				if cli.rawHelloBuf != nil || cli.HandshakeState.Hello.Raw != nil {
+					t.Fatal("expected rawHelloBuf and Hello.Raw cleared after Close")
+				}
+			} else {
+				if cli.rawHelloBuf != nil || cli.HandshakeState.Hello.Raw != nil {
+					t.Fatal("expected rawHelloBuf and Hello.Raw released after non-renegotiable TLS 1.2 handshake")
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			found := false
+			for _, b := range returned {
+				if len(b) > 0 && &b[0] == rawPtr {
+					found = true
+					if !allZero(b) {
+						t.Fatal("rawHelloBuf was not zeroed before PutBuffer")
+					}
+				}
+			}
+			if !found {
+				t.Fatal("rawHelloBuf was not returned to PutBuffer")
+			}
+		})
+	}
+}
+
 type spyRawInputBuffer struct {
 	bytesDetachBuf
 	growCalls      int

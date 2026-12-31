@@ -384,8 +384,11 @@ func (c *Conn) owningUConn() *UConn {
 }
 
 // clearPostHandshakeState releases ephemeral key share private keys, pooled
-// handshake scratch buffers, ECH context, and (when renegotiation cannot run)
-// rawHelloBuf and preset ClientHello references once a handshake finishes.
+// handshake scratch buffers, ECH context, and (for non-renegotiable
+// connections: TLS 1.3, nil config, RenegotiateNever, or failed handshakes)
+// recycles rawHelloBuf and clears HandshakeState.Hello.Raw and preset
+// ClientHello references once a handshake finishes so long-lived connections
+// do not pin pooled ClientHello buffers.
 func (c *UConn) clearPostHandshakeState() {
 	if c.HandshakeState.State13.KeyShareKeys != nil {
 		c.HandshakeState.State13.KeyShareKeys.Mlkem = nil
@@ -923,6 +926,7 @@ func (uconn *UConn) releaseRawHelloBuf() {
 	buf := uconn.takeRawHelloBufLocked()
 	uconn.rawHelloMu.Unlock()
 	if buf != nil {
+		clear(buf[:cap(buf)])
 		putBuf(buf)
 	}
 }
@@ -936,6 +940,7 @@ func (uconn *UConn) setRawHelloBuf(raw []byte) {
 	}
 	uconn.rawHelloMu.Unlock()
 	if old != nil {
+		clear(old[:cap(old)])
 		putBuf(old)
 	}
 }
@@ -1054,6 +1059,7 @@ func (uconn *UConn) takePrivateHelloLocked() *privateHelloScratch {
 
 func releaseHelloResources(buf, ksBuf []byte, priv *privateHelloScratch, ech *echClientContext) {
 	if buf != nil {
+		clear(buf[:cap(buf)])
 		putBuf(buf)
 	}
 	if ksBuf != nil {
