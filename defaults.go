@@ -79,8 +79,16 @@ func buildDefaultClientCipherSuites(hasAESGCM bool, tls13Suites []uint16) []uint
 	}
 	suites := make([]uint16, 0, len(precomputedDefaultCipherSuites)+len(tls13Suites))
 	for _, suiteId := range preferenceOrder {
-		if mutualCipherSuite(precomputedDefaultCipherSuites, suiteId) != nil {
-			suites = append(suites, suiteId)
+		// Check cipherSuites directly because utlsSupportedCipherSuites is
+		// populated in u_common.go's init(), which runs after package var init.
+		if !slices.Contains(precomputedDefaultCipherSuites, suiteId) {
+			continue
+		}
+		for _, cs := range cipherSuites {
+			if cs.id == suiteId {
+				suites = append(suites, suiteId)
+				break
+			}
 		}
 	}
 	suites = append(suites, tls13Suites...)
