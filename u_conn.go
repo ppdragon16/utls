@@ -921,14 +921,18 @@ func (uconn *UConn) takeRawHelloBufLocked() []byte {
 	return buf
 }
 
-func (uconn *UConn) releaseRawHelloBuf() {
-	uconn.rawHelloMu.Lock()
-	buf := uconn.takeRawHelloBufLocked()
-	uconn.rawHelloMu.Unlock()
+func putZeroedBuf(buf []byte) {
 	if buf != nil {
 		clear(buf[:cap(buf)])
 		putBuf(buf)
 	}
+}
+
+func (uconn *UConn) releaseRawHelloBuf() {
+	uconn.rawHelloMu.Lock()
+	buf := uconn.takeRawHelloBufLocked()
+	uconn.rawHelloMu.Unlock()
+	putZeroedBuf(buf)
 }
 
 func (uconn *UConn) setRawHelloBuf(raw []byte) {
@@ -939,10 +943,7 @@ func (uconn *UConn) setRawHelloBuf(raw []byte) {
 		uconn.HandshakeState.Hello.Raw = raw
 	}
 	uconn.rawHelloMu.Unlock()
-	if old != nil {
-		clear(old[:cap(old)])
-		putBuf(old)
-	}
+	putZeroedBuf(old)
 }
 
 func (uconn *UConn) takeECHCtxLocked() *echClientContext {
@@ -1058,10 +1059,7 @@ func (uconn *UConn) takePrivateHelloLocked() *privateHelloScratch {
 }
 
 func releaseHelloResources(buf, ksBuf []byte, priv *privateHelloScratch, ech *echClientContext) {
-	if buf != nil {
-		clear(buf[:cap(buf)])
-		putBuf(buf)
-	}
+	putZeroedBuf(buf)
 	if ksBuf != nil {
 		putBuf(ksBuf)
 	}

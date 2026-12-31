@@ -403,13 +403,12 @@ func TestUConnTLS12PostHandshakeReleaseAndZeroing(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name              string
-		reneg             RenegotiationSupport
-		keepAfterHS       bool
-		wantReturnedCount int
+		name        string
+		reneg       RenegotiationSupport
+		keepAfterHS bool
 	}{
-		{name: "RenegotiateNever", reneg: RenegotiateNever, keepAfterHS: false, wantReturnedCount: 1},
-		{name: "RenegotiateOnceAsClient", reneg: RenegotiateOnceAsClient, keepAfterHS: true, wantReturnedCount: 1},
+		{name: "RenegotiateNever", reneg: RenegotiateNever, keepAfterHS: false},
+		{name: "RenegotiateOnceAsClient", reneg: RenegotiateOnceAsClient, keepAfterHS: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origGet, origPut := GetBuffer, PutBuffer
