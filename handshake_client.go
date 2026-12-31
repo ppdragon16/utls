@@ -54,11 +54,15 @@ var (
 )
 
 func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, error) {
-	hello, keyShareKeys, ech, _, err := c.makeClientHelloPooled(false)
+	hello, keyShareKeys, ech, _, err := c.makeClientHelloWithScratch(false, nil)
 	return hello, keyShareKeys, ech, err
 }
 
 func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, []byte, error) {
+	return c.makeClientHelloWithScratch(poolKS, nil)
+}
+
+func (c *Conn) makeClientHelloWithScratch(poolKS bool, scratch *privateHelloScratch) (*clientHelloMsg, *keySharePrivateKeys, *echClientContext, []byte, error) {
 	config := c.config
 
 	// [UTLS SECTION START]
@@ -103,7 +107,13 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 		supportedPoints = []uint8{pointFormatUncompressed}
 	}
 
-	hello := &clientHelloMsg{
+	var hello *clientHelloMsg
+	if scratch != nil {
+		hello = &scratch.hello
+	} else {
+		hello = &clientHelloMsg{}
+	}
+	*hello = clientHelloMsg{
 		vers:                         maxVersion,
 		compressionMethods:           compressionMethods,
 		extendedMasterSecret:         true,
@@ -129,14 +139,18 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 	}
 
 	tls13Only := len(hello.supportedVersions) == 1 && hello.supportedVersions[0] == VersionTLS13
-	if !tls13Only {
+	hasTLS13 := len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13
+	usePrecomputedSuites := !tls13Only && config.CipherSuites == nil && (c.quic != nil || c.utls.sessionController == nil) && maxVersion >= VersionTLS12
+	if usePrecomputedSuites {
+		hello.cipherSuites = defaultClientCipherSuitesReadOnly(hasTLS13, fips140tls.Required(), hasAESGCMHardwareSupport)
+	} else if !tls13Only {
 		preferenceOrder := cipherSuitesPreferenceOrder
 		if !hasAESGCMHardwareSupport {
 			preferenceOrder = cipherSuitesPreferenceOrderNoAES
 		}
 		configCipherSuites := config.cipherSuites()
 		capSuites := len(configCipherSuites)
-		if len(hello.supportedVersions) > 0 && hello.supportedVersions[0] == VersionTLS13 {
+		if hasTLS13 {
 			capSuites += len(defaultCipherSuitesTLS13)
 		}
 		hello.cipherSuites = make([]uint16, 0, capSuites)
@@ -193,7 +207,9 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 		} else {
 			tls13Suites = defaultCipherSuitesTLS13NoAES
 		}
-		if tls13Only && (c.quic != nil || c.utls.sessionController == nil) {
+		if usePrecomputedSuites {
+			// TLS 1.3 suites are already appended in precomputed slice.
+		} else if tls13Only && (c.quic != nil || c.utls.sessionController == nil) {
 			hello.cipherSuites = tls13Suites[:len(tls13Suites):len(tls13Suites)]
 		} else {
 			hello.cipherSuites = append(hello.cipherSuites, tls13Suites...)
@@ -203,7 +219,12 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 			return nil, nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
 		}
 		curveID := hello.supportedCurves[0]
-		keyShareKeys = &keySharePrivateKeys{curveID: curveID}
+		if scratch != nil {
+			keyShareKeys = &scratch.keyShareKeys
+			*keyShareKeys = keySharePrivateKeys{curveID: curveID}
+		} else {
+			keyShareKeys = &keySharePrivateKeys{curveID: curveID}
+		}
 		// Note that if X25519MLKEM768 is supported, it will be first because
 		// the preference order is fixed.
 		if curveID == X25519MLKEM768 {
@@ -237,13 +258,24 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 			// shares (as a fallback) and we reuse the same X25519 ephemeral
 			// key, as allowed by draft-ietf-tls-hybrid-design-09, Section 3.2.
 			if slices.Contains(hello.supportedCurves, X25519) {
-				hello.keyShares = []keyShare{
-					{group: X25519MLKEM768, data: keyShareData},
-					{group: X25519, data: keyShareData[mlkem.EncapsulationKeySize768:]},
+				if scratch != nil {
+					hello.keyShares = scratch.keyShares[:2]
+					hello.keyShares[0] = keyShare{group: X25519MLKEM768, data: keyShareData}
+					hello.keyShares[1] = keyShare{group: X25519, data: keyShareData[mlkem.EncapsulationKeySize768:]}
+				} else {
+					hello.keyShares = []keyShare{
+						{group: X25519MLKEM768, data: keyShareData},
+						{group: X25519, data: keyShareData[mlkem.EncapsulationKeySize768:]},
+					}
 				}
 			} else {
-				hello.keyShares = []keyShare{
-					{group: X25519MLKEM768, data: keyShareData},
+				if scratch != nil {
+					hello.keyShares = scratch.keyShares[:1]
+					hello.keyShares[0] = keyShare{group: X25519MLKEM768, data: keyShareData}
+				} else {
+					hello.keyShares = []keyShare{
+						{group: X25519MLKEM768, data: keyShareData},
+					}
 				}
 			}
 		} else {
@@ -254,7 +286,12 @@ func (c *Conn) makeClientHelloPooled(poolKS bool) (*clientHelloMsg, *keySharePri
 			if err != nil {
 				return nil, nil, nil, nil, err
 			}
-			hello.keyShares = []keyShare{{group: curveID, data: keyShareKeys.ecdhe.PublicKey().Bytes()}}
+			if scratch != nil {
+				hello.keyShares = scratch.keyShares[:1]
+				hello.keyShares[0] = keyShare{group: curveID, data: keyShareKeys.ecdhe.PublicKey().Bytes()}
+			} else {
+				hello.keyShares = []keyShare{{group: curveID, data: keyShareKeys.ecdhe.PublicKey().Bytes()}}
+			}
 		}
 	}
 
@@ -364,7 +401,20 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	// need to be reset.
 	c.didResume = false
 
-	hello, keyShareKeys, ech, ksBuf, err := c.makeClientHelloPooled(true)
+	var scratch *privateHelloScratch
+	if c.quic != nil || c.utls.sessionController == nil {
+		if v := privateHelloScratchPool.Get(); v != nil {
+			scratch = v.(*privateHelloScratch)
+		} else {
+			scratch = &privateHelloScratch{}
+		}
+		defer func() {
+			*scratch = privateHelloScratch{}
+			privateHelloScratchPool.Put(scratch)
+		}()
+	}
+
+	hello, keyShareKeys, ech, ksBuf, err := c.makeClientHelloWithScratch(true, scratch)
 	if err != nil {
 		return err
 	}
@@ -439,17 +489,20 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	// and TLS 1.3 transcriptMsg reuse the exact same bytes (cleared on HRR).
 	if hello.original == nil {
 		helloBuf := getBuf(hello.marshaledSize())
-		b := cryptobyte.NewFixedBuilder(helloBuf[:0])
-		if err := hello.marshalTo(b); err == nil {
-			if raw, err := b.Bytes(); err == nil {
-				hello.original = raw
-				defer func() {
-					hello.original = nil
-					putBuf(helloBuf)
-				}()
-			} else {
+		b := cryptobyte.GetFixedBuilder(helloBuf[:0])
+		marshalErr := hello.marshalTo(b)
+		var raw []byte
+		var bytesErr error
+		if marshalErr == nil {
+			raw, bytesErr = b.Bytes()
+		}
+		cryptobyte.PutBuilder(b)
+		if marshalErr == nil && bytesErr == nil {
+			hello.original = raw
+			defer func() {
+				hello.original = nil
 				putBuf(helloBuf)
-			}
+			}()
 		} else {
 			putBuf(helloBuf)
 		}

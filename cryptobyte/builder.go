@@ -75,6 +75,17 @@ func NewFixedBuilder(buffer []byte) *Builder {
 	}
 }
 
+// GetFixedBuilder returns a fixed-size Builder from an internal pool that
+// appends into the given buffer. Callers must return it with PutBuilder.
+func GetFixedBuilder(buffer []byte) *Builder {
+	b := builderPool.Get().(*Builder)
+	*b = Builder{
+		result:    buffer,
+		fixedSize: true,
+	}
+	return b
+}
+
 // SetError sets the value to be returned as the error from Bytes. Writes
 // performed after calling SetError are ignored.
 func (b *Builder) SetError(err error) {

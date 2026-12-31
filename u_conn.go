@@ -81,8 +81,9 @@ type UConn struct {
 }
 
 type privateHelloScratch struct {
-	hello     clientHelloMsg
-	keyShares [4]keyShare
+	hello        clientHelloMsg
+	keyShares    [4]keyShare
+	keyShareKeys keySharePrivateKeys
 }
 
 var privateHelloScratchPool sync.Pool

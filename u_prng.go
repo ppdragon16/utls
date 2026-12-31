@@ -81,9 +81,8 @@ func newPRNG() (*prng, error) {
 
 // newPRNGWithSeed initializes a new PRNG using an existing seed.
 func newPRNGWithSeed(seed *PRNGSeed) (*prng, error) {
-	p := &prng{
-		randomStream: *sha3.NewSHAKE256(),
-	}
+	// Zero-value sha3.SHAKE is a usable SHAKE256 instance.
+	p := &prng{}
 	if _, err := p.randomStream.Write(seed[:]); err != nil {
 		return nil, err
 	}

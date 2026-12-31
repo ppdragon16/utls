@@ -1264,13 +1264,26 @@ func supportedVersionsFromMax(maxVersion uint16) []uint16 {
 // curvePreferencesReadOnly returns the supported curves without cloning the
 // default slice; callers must not mutate the returned slice.
 func (c *Config) curvePreferencesReadOnly(version uint16) []CurveID {
-	if c == nil || len(c.CurvePreferences) == 0 {
-		if version < VersionTLS13 {
-			return precomputedDefaultCurvePreferencesLegacy
-		}
-		return precomputedDefaultCurvePreferencesTLS13
+	defaults := precomputedDefaultCurvePreferencesTLS13
+	if version < VersionTLS13 {
+		defaults = precomputedDefaultCurvePreferencesLegacy
 	}
-	return c.curvePreferences(version)
+	if c == nil || len(c.CurvePreferences) == 0 {
+		return defaults
+	}
+	// Fast path: if CurvePreferences is already a strictly increasing
+	// subsequence of defaults, return it directly without allocating a clone.
+	j := 0
+	for _, curve := range c.CurvePreferences {
+		for j < len(defaults) && defaults[j] != curve {
+			j++
+		}
+		if j == len(defaults) {
+			return c.curvePreferences(version)
+		}
+		j++
+	}
+	return c.CurvePreferences[:len(c.CurvePreferences):len(c.CurvePreferences)]
 }
 
 func (c *Config) curvePreferences(version uint16) []CurveID {

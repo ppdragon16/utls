@@ -3126,6 +3126,33 @@ func (uconn *UConn) generateRandomizedSpec() (ClientHelloSpec, error) {
 	return generateRandomizedSpec(&uconn.ClientHelloID, uconn.serverName, uconn.config.NextProtos)
 }
 
+// randomizedPresetSlab packs all extension structs and small fixed backing
+// arrays produced by generateRandomizedSpec into a single heap allocation.
+type randomizedPresetSlab struct {
+	sni                SNIExtension
+	sessionTicket      SessionTicketExtension
+	sigAndHash         SignatureAlgorithmsExtension
+	sigAndHashAlgos    [11]SignatureScheme
+	points             SupportedPointsExtension
+	pointsBuf          [1]byte
+	curves             SupportedCurvesExtension
+	curveIDs           [5]CurveID
+	alpn               ALPNExtension
+	padding            UtlsPaddingExtension
+	status             StatusRequestExtension
+	sct                SCTExtension
+	reneg              RenegotiationInfoExtension
+	ems                ExtendedMasterSecretExtension
+	ks                 KeyShareExtension
+	ksBuf              [3]KeyShare
+	pskExchangeModes   PSKKeyExchangeModesExtension
+	pskModesBuf        [1]uint8
+	supportedVersions  SupportedVersionsExtension
+	alps               ApplicationSettingsExtension
+	alpsBuf            [1]string
+	extensions         [15]TLSExtension
+}
+
 func generateRandomizedSpec(
 	id *ClientHelloID,
 	serverName string,
@@ -3173,16 +3200,20 @@ func generateRandomizedSpec(
 
 	if r.FlipWeightedCoin(id.Weights.TLSVersMax_Set_VersionTLS13) {
 		// randomize min TLS version
-		minTLSVersCandidates := []uint16{VersionTLS10, VersionTLS12}
+		minTLSVersCandidates := [2]uint16{VersionTLS10, VersionTLS12}
 		p.TLSVersMin = minTLSVersCandidates[r.Intn(len(minTLSVersCandidates))]
 		p.TLSVersMax = VersionTLS13
-		tls13ciphers := make([]uint16, len(defaultCipherSuitesTLS13))
+		var tls13Buf [3]uint16
+		tls13ciphers := tls13Buf[:len(defaultCipherSuitesTLS13)]
 		copy(tls13ciphers, defaultCipherSuitesTLS13)
 		r.rand.Shuffle(len(tls13ciphers), func(i, j int) {
 			tls13ciphers[i], tls13ciphers[j] = tls13ciphers[j], tls13ciphers[i]
 		})
 		// appending TLS 1.3 ciphers before TLS 1.2, since that's what popular implementations do
-		shuffledSuites = append(tls13ciphers, shuffledSuites...)
+		combined := make([]uint16, len(tls13ciphers)+len(shuffledSuites))
+		copy(combined, tls13ciphers)
+		copy(combined[len(tls13ciphers):], shuffledSuites)
+		shuffledSuites = combined
 
 		// TLS 1.3 forbids RC4 in any configurations
 		shuffledSuites = removeRC4Ciphers(shuffledSuites)
@@ -3193,17 +3224,24 @@ func generateRandomizedSpec(
 
 	p.CipherSuites = removeRandomCiphers(r, shuffledSuites, id.Weights.CipherSuites_Remove_RandomCiphers)
 
-	sni := SNIExtension{ServerName: serverName}
-	sessionTicket := SessionTicketExtension{}
-
-	sigAndHashAlgos := []SignatureScheme{
-		ECDSAWithP256AndSHA256,
-		PKCS1WithSHA256,
-		ECDSAWithP384AndSHA384,
-		PKCS1WithSHA384,
-		PKCS1WithSHA1,
-		PKCS1WithSHA512,
+	s := &randomizedPresetSlab{
+		sni: SNIExtension{ServerName: serverName},
+		sigAndHashAlgos: [11]SignatureScheme{
+			ECDSAWithP256AndSHA256,
+			PKCS1WithSHA256,
+			ECDSAWithP384AndSHA384,
+			PKCS1WithSHA384,
+			PKCS1WithSHA1,
+			PKCS1WithSHA512,
+		},
+		pointsBuf:   [1]byte{pointFormatUncompressed},
+		padding:     UtlsPaddingExtension{GetPaddingLen: BoringPaddingStyle},
+		reneg:       RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
+		pskModesBuf: [1]uint8{pskModeDHE},
+		alpsBuf:     [1]string{"h2"},
 	}
+
+	sigAndHashAlgos := s.sigAndHashAlgos[:6]
 
 	if r.FlipWeightedCoin(id.Weights.SigAndHashAlgos_Append_ECDSAWithSHA1) {
 		sigAndHashAlgos = append(sigAndHashAlgos, ECDSAWithSHA1)
@@ -3224,14 +3262,10 @@ func generateRandomizedSpec(
 	r.rand.Shuffle(len(sigAndHashAlgos), func(i, j int) {
 		sigAndHashAlgos[i], sigAndHashAlgos[j] = sigAndHashAlgos[j], sigAndHashAlgos[i]
 	})
-	sigAndHash := SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: sigAndHashAlgos}
+	s.sigAndHash.SupportedSignatureAlgorithms = sigAndHashAlgos
+	s.points.SupportedPoints = s.pointsBuf[:]
 
-	status := StatusRequestExtension{}
-	sct := SCTExtension{}
-	ems := ExtendedMasterSecretExtension{}
-	points := SupportedPointsExtension{SupportedPoints: []byte{pointFormatUncompressed}}
-
-	curveIDs := make([]CurveID, 0, 5)
+	curveIDs := s.curveIDs[:0]
 	hasMLKEM := false
 	if r.FlipWeightedCoin(id.Weights.CurveIDs_Append_X25519) && p.TLSVersMax == VersionTLS13 {
 		curveIDs = append(curveIDs, X25519MLKEM768)
@@ -3245,18 +3279,15 @@ func generateRandomizedSpec(
 		curveIDs = append(curveIDs, CurveP521)
 	}
 
-	curves := SupportedCurvesExtension{curveIDs}
+	s.curves.Curves = curveIDs
 
-	padding := UtlsPaddingExtension{GetPaddingLen: BoringPaddingStyle}
-	reneg := RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient}
-
-	p.Extensions = make([]TLSExtension, 0, 14)
+	p.Extensions = s.extensions[:0]
 	p.Extensions = append(p.Extensions,
-		&sni,
-		&sessionTicket,
-		&sigAndHash,
-		&points,
-		&curves,
+		&s.sni,
+		&s.sessionTicket,
+		&s.sigAndHash,
+		&s.points,
+		&s.curves,
 	)
 
 	if WithALPN {
@@ -3264,46 +3295,46 @@ func generateRandomizedSpec(
 			// if user didn't specify alpn yet, choose something popular
 			nextProtos = []string{"h2", "http/1.1"}
 		}
-		alpn := ALPNExtension{AlpnProtocols: nextProtos}
-		p.Extensions = append(p.Extensions, &alpn)
+		s.alpn.AlpnProtocols = nextProtos
+		p.Extensions = append(p.Extensions, &s.alpn)
 	}
 
 	if r.FlipWeightedCoin(id.Weights.Extensions_Append_Padding) || p.TLSVersMax == VersionTLS13 {
 		// always include for TLS 1.3, since TLS 1.3 ClientHellos are often over 256 bytes
 		// and that's when padding is required to work around buggy middleboxes
-		p.Extensions = append(p.Extensions, &padding)
+		p.Extensions = append(p.Extensions, &s.padding)
 	}
 	if r.FlipWeightedCoin(id.Weights.Extensions_Append_Status) {
-		p.Extensions = append(p.Extensions, &status)
+		p.Extensions = append(p.Extensions, &s.status)
 	}
 	if r.FlipWeightedCoin(id.Weights.Extensions_Append_SCT) {
-		p.Extensions = append(p.Extensions, &sct)
+		p.Extensions = append(p.Extensions, &s.sct)
 	}
 	if r.FlipWeightedCoin(id.Weights.Extensions_Append_Reneg) {
-		p.Extensions = append(p.Extensions, &reneg)
+		p.Extensions = append(p.Extensions, &s.reneg)
 	}
 	if r.FlipWeightedCoin(id.Weights.Extensions_Append_EMS) {
-		p.Extensions = append(p.Extensions, &ems)
+		p.Extensions = append(p.Extensions, &s.ems)
 	}
 	if p.TLSVersMax == VersionTLS13 {
-		ks := KeyShareExtension{[]KeyShare{
-			{Group: X25519}, // the key for the group will be generated later
-		}}
+		ksShares := s.ksBuf[:1]
+		ksShares[0] = KeyShare{Group: X25519} // the key for the group will be generated later
 		if r.FlipWeightedCoin(id.Weights.FirstKeyShare_Set_CurveP256) { // legacy setting, not used by default
-			ks.KeyShares[0].Group = CurveP256
+			ksShares[0].Group = CurveP256
 		} else {
 			if r.FlipWeightedCoin(id.Weights.KeyShare_Append_RandomGroups) {
-				ks.KeyShares = append(ks.KeyShares, KeyShare{Group: CurveP256})
+				ksShares = append(ksShares, KeyShare{Group: CurveP256})
 			}
 			if hasMLKEM && r.FlipWeightedCoin(id.Weights.KeyShare_Append_RandomGroups) {
-				ks.KeyShares = append([]KeyShare{{Group: X25519MLKEM768}}, ks.KeyShares...)
+				ksShares = ksShares[:len(ksShares)+1]
+				copy(ksShares[1:], ksShares[:len(ksShares)-1])
+				ksShares[0] = KeyShare{Group: X25519MLKEM768}
 			}
 		}
-		pskExchangeModes := PSKKeyExchangeModesExtension{[]uint8{pskModeDHE}}
-		supportedVersionsExt := SupportedVersionsExtension{
-			Versions: makeSupportedVersions(p.TLSVersMin, p.TLSVersMax),
-		}
-		p.Extensions = append(p.Extensions, &ks, &pskExchangeModes, &supportedVersionsExt)
+		s.ks.KeyShares = ksShares
+		s.pskExchangeModes.Modes = s.pskModesBuf[:]
+		s.supportedVersions.Versions = makeSupportedVersions(p.TLSVersMin, p.TLSVersMax)
+		p.Extensions = append(p.Extensions, &s.ks, &s.pskExchangeModes, &s.supportedVersions)
 
 		// Randomly add an ALPS extension. ALPS is TLS 1.3-only and may only
 		// appear when an ALPN extension is present
@@ -3329,8 +3360,8 @@ func generateRandomizedSpec(
 			if float64(v)/float64(math.MaxInt64) > 1.0-w {
 				// As with the ALPN case above, default to something popular
 				// (unlike ALPN, ALPS can't yet be specified in uconn.config).
-				alps := &ApplicationSettingsExtension{SupportedProtocols: []string{"h2"}}
-				p.Extensions = append(p.Extensions, alps)
+				s.alps.SupportedProtocols = s.alpsBuf[:]
+				p.Extensions = append(p.Extensions, &s.alps)
 			}
 		}
 

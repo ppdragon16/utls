@@ -72,6 +72,49 @@ func defaultCipherSuites() []uint16 {
 	return precomputedDefaultCipherSuites
 }
 
+func buildDefaultClientCipherSuites(hasAESGCM bool, tls13Suites []uint16) []uint16 {
+	preferenceOrder := cipherSuitesPreferenceOrder
+	if !hasAESGCM {
+		preferenceOrder = cipherSuitesPreferenceOrderNoAES
+	}
+	suites := make([]uint16, 0, len(precomputedDefaultCipherSuites)+len(tls13Suites))
+	for _, suiteId := range preferenceOrder {
+		if mutualCipherSuite(precomputedDefaultCipherSuites, suiteId) != nil {
+			suites = append(suites, suiteId)
+		}
+	}
+	suites = append(suites, tls13Suites...)
+	return suites[:len(suites):len(suites)]
+}
+
+var (
+	precomputedClientCipherSuites12AES       = buildDefaultClientCipherSuites(true, nil)
+	precomputedClientCipherSuites12NoAES     = buildDefaultClientCipherSuites(false, nil)
+	precomputedClientCipherSuites13AES       = buildDefaultClientCipherSuites(true, defaultCipherSuitesTLS13)
+	precomputedClientCipherSuites13NoAES     = buildDefaultClientCipherSuites(false, defaultCipherSuitesTLS13NoAES)
+	precomputedClientCipherSuites13FIPS      = buildDefaultClientCipherSuites(true, defaultCipherSuitesTLS13FIPS)
+	precomputedClientCipherSuites13NoAESFIPS = buildDefaultClientCipherSuites(false, defaultCipherSuitesTLS13FIPS)
+)
+
+func defaultClientCipherSuitesReadOnly(hasTLS13, fips, hasAESGCM bool) []uint16 {
+	if !hasTLS13 {
+		if hasAESGCM {
+			return precomputedClientCipherSuites12AES
+		}
+		return precomputedClientCipherSuites12NoAES
+	}
+	if fips {
+		if hasAESGCM {
+			return precomputedClientCipherSuites13FIPS
+		}
+		return precomputedClientCipherSuites13NoAESFIPS
+	}
+	if hasAESGCM {
+		return precomputedClientCipherSuites13AES
+	}
+	return precomputedClientCipherSuites13NoAES
+}
+
 // defaultCipherSuitesTLS13 is also the preference order, since there are no
 // disabled by default TLS 1.3 cipher suites. The same AES vs ChaCha20 logic as
 // cipherSuitesPreferenceOrder applies.

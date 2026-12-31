@@ -318,7 +318,7 @@ func (e *UtlsPreSharedKeyExtension) PatchBuiltHello(hello *PubClientHelloMsg) er
 
 	// copied from handshake_messages.go in 1.22
 	lenWithoutBinders := len(helloBytes)
-	b := cryptobyte.NewFixedBuilder(private.original[:lenWithoutBinders])
+	b := cryptobyte.GetFixedBuilder(private.original[:lenWithoutBinders])
 	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
 		for _, binder := range private.pskBinders {
 			b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
@@ -326,7 +326,9 @@ func (e *UtlsPreSharedKeyExtension) PatchBuiltHello(hello *PubClientHelloMsg) er
 			})
 		}
 	})
-	if out, err := b.Bytes(); err != nil || len(out) != len(private.original) {
+	out, err := b.Bytes()
+	cryptobyte.PutBuilder(b)
+	if err != nil || len(out) != len(private.original) {
 		return errors.New("tls: internal error: failed to update binders")
 	}
 
